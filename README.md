@@ -1,4 +1,6 @@
-# 만화 뷰어 (MangaViewer)
+# MediaViewer
+
+만화와 영상을 함께 관리하는 라이브러리 뷰어입니다. 실행 파일 이름은 `MangaViewer.exe`입니다.
 
 PySide6로 만든 데스크톱 만화 뷰어입니다. 영상 탭도 있습니다. NVIDIA RTX Video Super Resolution(VSR)으로 페이지를 업스케일합니다.
 
@@ -174,3 +176,6 @@ mangaviewer/
 - 만화 번역기 연동: 리더에서 지금 보이는 쪽을 번역 결과로 바꿔 보여 주기
 - rar/cbr 지원 (`rarfile` + UnRAR)
 - PyInstaller로 exe 빌드: VSR을 쓰면 torch 때문에 용량이 2GB를 넘으니 Lanczos 버전과 따로 빌드 권장
+
+## 라이선스
+MIT. 자세한 내용은 [LICENSE](LICENSE)를 보세요.
