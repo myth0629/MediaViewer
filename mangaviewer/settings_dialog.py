@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QVBoxLayout)
 
-from . import __version__
+from . import __version__, theme
 from .updater import is_frozen
 from .videotools import find_potplayer
 
@@ -16,7 +16,8 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, status: str, qualities: list[str], parent=None):
         super().__init__(parent)
         self.setWindowTitle("설정")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
+        theme.apply_dark_titlebar(self)
         s = settings
 
         up = QGroupBox("업스케일")
@@ -89,13 +90,20 @@ class SettingsDialog(QDialog):
         u.addRow(self.check_updates)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("저장")
+        ok_btn.setProperty("primary", True)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 16)
+        lay.setSpacing(10)
         lay.addWidget(up)
         lay.addWidget(rd)
         lay.addWidget(vd)
         lay.addWidget(info)
+        lay.addSpacing(4)
         lay.addWidget(buttons)
 
     def _browse_player(self):

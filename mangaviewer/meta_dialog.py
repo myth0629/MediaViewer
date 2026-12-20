@@ -34,6 +34,7 @@ class MetaEditDialog(QDialog):
         self.comics = comics
         self.setWindowTitle("작가 / 작품 정보 편집")
         self.resize(820, 560)
+        theme.apply_dark_titlebar(self)
         multi = len(comics) > 1
         self._preview_timer = QTimer(self, singleShot=True, interval=120)
         self._preview_timer.timeout.connect(self._preview)
@@ -123,11 +124,15 @@ class MetaEditDialog(QDialog):
 
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("적용")
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("적용")
+        ok_btn.setProperty("primary", True)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 16)
+        lay.setSpacing(10)
         lay.addWidget(head)
         lay.addWidget(self.tabs, 1)
         lay.addWidget(buttons)

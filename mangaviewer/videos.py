@@ -9,13 +9,13 @@ from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QR
                             QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygon, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
-                               QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
-                               QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle,
-                               QStyledItemDelegate, QTableView, QToolBar, QToolButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy,
+                               QSlider, QStackedWidget, QStyle, QStyledItemDelegate, QTableView,
+                               QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-from . import theme
+from . import icons, theme
 from .cache import ByteLRU
 from .db import Database
 from .library import two_line_elide
@@ -24,12 +24,15 @@ from .thumbs import ThumbnailLoader
 from .videotools import VideoScanner, make_video_thumb, play, resolve_player, video_thumb_path
 
 ROLE = Qt.ItemDataRole.UserRole + 1
-(C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_VIEWS, C_PLAYED, C_ADDED) = range(9)
-HEADERS = ["★", "제목", "폴더", "길이", "해상도", "크기", "재생", "최근 재생", "추가한 날"]
-SORTS = [("title", "제목순"), ("added", "최근 추가순"), ("played", "최근 재생순"),
+(C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_VIEWS, C_PLAYED, C_MTIME, C_ADDED, C_TAGS) = range(11)
+HEADERS = ["★", "제목", "폴더", "길이", "해상도", "크기", "재생", "최근 재생", "수정일", "추가한 날", "태그"]
+SORTS = [("title", "제목순"), ("mtime", "날짜순"), ("added", "최근 추가순"), ("played", "최근 재생순"),
          ("views", "많이 본 순"), ("duration", "길이순"), ("size", "크기순")]
+DESC_DEFAULT_SORTS = {"mtime", "added", "played", "views", "duration", "size"}
 HEADER_SORT = {C_FAV: "fav", C_TITLE: "title", C_FOLDER: "title", C_DUR: "duration",
-               C_RES: "res", C_SIZE: "size", C_VIEWS: "views", C_PLAYED: "played", C_ADDED: "added"}
+               C_RES: "res", C_SIZE: "size", C_VIEWS: "views", C_PLAYED: "played", C_MTIME: "mtime",
+               C_ADDED: "added", C_TAGS: "tags"}
+VIDEO_GROUPS = [("folder", "폴더별"), ("tag", "태그별")]
 CATEGORIES = [("all", "전체"), ("fav", "즐겨찾기"), ("unwatched", "안 본 영상"), ("watched", "본 영상")]
 THUMB_POSITIONS = (0.12, 0.28, 0.45, 0.62, 0.8)
 
@@ -76,6 +79,7 @@ def _fmt_time(ts) -> str:
 
 def _sort_key(key: str):
     return {
+        "mtime": lambda v: (v["mtime"] or 0, v["_kt"]),
         "added": lambda v: (v["added_at"], v["_kt"]),
         "played": lambda v: (v["last_played"] or 0, v["_kt"]),
         "views": lambda v: (v["play_count"], v["last_played"] or 0, v["_kt"]),
@@ -83,6 +87,7 @@ def _sort_key(key: str):
         "size": lambda v: (v["size"], v["_kt"]),
         "res": lambda v: (v["height"], v["_kt"]),
         "fav": lambda v: (-v["favorite"], v["_kt"]),
+        "tags": lambda v: (not v.get("_tags"), ", ".join(v.get("_tags", ())), v["_kt"]),
     }.get(key, lambda v: v["_kt"])
 
 
@@ -96,32 +101,52 @@ class VideoModel(QAbstractTableModel):
         self.loader = ThumbnailLoader(self, maker=make_video_thumb, path_fn=video_thumb_path)
         self.loader.ready.connect(self._thumb_ready)
         self.sort_key, self.sort_desc = "title", False
+        self.playlist_order: dict[int, int] | None = None
 
     @staticmethod
     def _prep(v):
+        tags = v.get("_tags") or []
+        v["_tags"] = tags
         v["_kt"] = (natural_key(v["folder"]), natural_key(v["title"]))
-        v["_fold"] = (v["title"] + "\n" + v["folder"]).casefold()
+        tag_str = " ".join(tags) + " " + " ".join("#" + t for t in tags) if tags else ""
+        v["_fold"] = "\n".join((v["title"], v["folder"], tag_str)).casefold()
         return v
 
     def _reindex(self):
         self.row_of = {v["id"]: i for i, v in enumerate(self.rows)}
 
+    def _sort_rows(self):
+        if self.playlist_order is not None:
+            order = self.playlist_order
+            self.rows.sort(key=lambda v: (order.get(v["id"], 1_000_000_000), v["_kt"]))
+        else:
+            self.rows.sort(key=_sort_key(self.sort_key), reverse=self.sort_desc)
+
     def reload(self):
         self.beginResetModel()
-        self.rows = [self._prep(v) for v in self.db.all_videos()]
-        self.rows.sort(key=_sort_key(self.sort_key), reverse=self.sort_desc)
+        tmap = self.db.tags_map("video")
+        self.rows = []
+        for v in self.db.all_videos():
+            v["_tags"] = tmap.get(v["id"], [])
+            self.rows.append(self._prep(v))
+        self._sort_rows()
         self._reindex()
         self.endResetModel()
 
     def set_sort(self, key, desc):
         self.sort_key, self.sort_desc = key, desc
+        if self.playlist_order is None:
+            self.resort()
+
+    def set_playlist_order(self, item_ids: list[int] | None):
+        self.playlist_order = {iid: i for i, iid in enumerate(item_ids)} if item_ids is not None else None
         self.resort()
 
     def resort(self):
         self.layoutAboutToBeChanged.emit()
         old = self.persistentIndexList()
         ids = [(self.rows[i.row()]["id"], i.column()) for i in old]
-        self.rows.sort(key=_sort_key(self.sort_key), reverse=self.sort_desc)
+        self._sort_rows()
         self._reindex()
         self.changePersistentIndexList(old, [self.index(self.row_of[i], c) for i, c in ids])
         self.layoutChanged.emit()
@@ -129,8 +154,12 @@ class VideoModel(QAbstractTableModel):
     def upsert_rows(self, rows):
         new = []
         for v in rows:
-            self._prep(v)
             r = self.row_of.get(v["id"])
+            if r is not None:
+                v["_tags"] = self.rows[r].get("_tags", [])
+            else:
+                v.setdefault("_tags", [])
+            self._prep(v)
             if r is None:
                 new.append(v)
             else:
@@ -162,6 +191,8 @@ class VideoModel(QAbstractTableModel):
         if r is None:
             return
         self.rows[r].update(fields)
+        if fields.keys() & {"title", "folder", "_tags"}:
+            self._prep(self.rows[r])
         self.dataChanged.emit(self.index(r, 0), self.index(r, len(HEADERS) - 1))
 
     def get(self, vid):
@@ -205,11 +236,15 @@ class VideoModel(QAbstractTableModel):
                 C_FAV: "★" if v["favorite"] else "☆", C_TITLE: v["title"], C_FOLDER: v["folder"],
                 C_DUR: fmt_duration(v["duration"]), C_RES: fmt_res(v), C_SIZE: fmt_size(v["size"]),
                 C_VIEWS: f"{v['play_count']}회" if v["play_count"] else "",
-                C_PLAYED: _fmt_time(v["last_played"]), C_ADDED: _fmt_time(v["added_at"]),
+                C_PLAYED: _fmt_time(v["last_played"]), C_MTIME: _fmt_time(v["mtime"]),
+                C_ADDED: _fmt_time(v["added_at"]),
+                C_TAGS: " ".join(f"#{t}" for t in (v.get("_tags") or ())) if v.get("_tags") else "",
             }[col]
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == C_FAV:
                 return theme.ACCENT if v["favorite"] else theme.SUBTEXT
+            if col == C_TAGS:
+                return QColor("#d4a459")
             if col != C_TITLE:
                 return theme.SUBTEXT
             if v["play_count"]:
@@ -224,14 +259,18 @@ class VideoModel(QAbstractTableModel):
 class VideoFilter(QSortFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.category, self.folder, self.text = "all", None, ""
+        self.category, self.folder, self.tag, self.playlist_ids, self.text = "all", None, None, None, ""
 
-    def set_filter(self, category=None, folder=..., text=None):
+    def set_filter(self, category=None, folder=..., tag=..., playlist_ids=..., text=None):
         changed = False
         if category is not None and category != self.category:
             self.category, changed = category, True
         if folder is not ... and folder != self.folder:
             self.folder, changed = folder, True
+        if tag is not ... and tag != self.tag:
+            self.tag, changed = tag, True
+        if playlist_ids is not ... and playlist_ids != self.playlist_ids:
+            self.playlist_ids, changed = playlist_ids, True
         if text is not None and text.strip().casefold() != self.text:
             self.text, changed = text.strip().casefold(), True
         if changed:
@@ -239,6 +278,8 @@ class VideoFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         v = self.sourceModel().rows[row]
+        if self.playlist_ids is not None and v["id"] not in self.playlist_ids:
+            return False
         c = self.category
         if c == "fav" and not v["favorite"]:
             return False
@@ -249,12 +290,16 @@ class VideoFilter(QSortFilterProxyModel):
         if self.folder is not None and v["folder"] != self.folder \
                 and not v["folder"].startswith(self.folder + "/"):
             return False
+        if self.tag is not None:
+            tags = v.get("_tags") or ()
+            if (self.tag == "" and tags) or (self.tag != "" and self.tag not in tags):
+                return False
         return not self.text or self.text in v["_fold"]
 
 
 class VideoDelegate(QStyledItemDelegate):
-    TEXT_H = 50
-    PAD = 8
+    TEXT_H = 52
+    PAD = 10
 
     def __init__(self, view, model: VideoModel, on_star):
         super().__init__(view)
@@ -262,12 +307,14 @@ class VideoDelegate(QStyledItemDelegate):
         self.thumb_w = 260
         self._elide = {}
         base = QFont(view.font())
-        self.f_title = QFont(base); self.f_title.setPixelSize(13)
+        self.f_title = QFont(base); self.f_title.setPixelSize(13); self.f_title.setWeight(QFont.Weight.Medium)
         self.f_info = QFont(base); self.f_info.setPixelSize(11)
-        self.f_badge = QFont(base); self.f_badge.setPixelSize(11); self.f_badge.setBold(True)
-        self.f_star = QFont(base); self.f_star.setPixelSize(16)
+        self.f_badge = QFont(base); self.f_badge.setPixelSize(10.5); self.f_badge.setWeight(QFont.Weight.DemiBold)
+        self.f_star = QFont(base); self.f_star.setPixelSize(15)
         self.fm_title, self.fm_info = QFontMetrics(self.f_title), QFontMetrics(self.f_info)
         self.fm_badge = QFontMetrics(self.f_badge)
+        self.c_border = QColor(255, 255, 255, 18)
+        self.c_border_hover = QColor(255, 255, 255, 72)
 
     def thumb_h(self):
         return round(self.thumb_w * 9 / 16)
@@ -294,7 +341,7 @@ class VideoDelegate(QStyledItemDelegate):
         tw, th = round(t.width() * dpr), round(t.height() * dpr)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         clip = QPainterPath()
-        clip.addRoundedRect(t, 6, 6)
+        clip.addRoundedRect(t, 8, 8)
         p.fillPath(clip, theme.CARD)
         p.setClipPath(clip)
         pm = self.model.thumb(v, tw, th)
@@ -308,53 +355,59 @@ class VideoDelegate(QStyledItemDelegate):
             p.drawText(t, Qt.AlignmentFlag.AlignCenter,
                        "미리보기 없음" if self.model.loader.has_failed(v["id"]) else "썸네일 만드는 중")
         if v["play_count"] and not hover:
-            p.fillRect(t, QColor(0, 0, 0, 70))   # 본 영상은 살짝 어둡게
+            p.fillRect(t, QColor(0, 0, 0, 65))   # 본 영상은 살짝 어둡게
         if hover:
-            p.fillRect(t, QColor(0, 0, 0, 60))
-            r = min(t.width(), t.height()) // 6
+            p.fillRect(t, QColor(0, 0, 0, 52))
+            r = max(16, min(t.width(), t.height()) // 6)
             c = t.center()
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 150))
+            p.setPen(QPen(QColor(255, 255, 255, 75), 1.5))
+            p.setBrush(QColor(14, 16, 20, 175))
             p.drawEllipse(c, r, r)
-            p.setBrush(QColor(255, 255, 255, 230))
-            p.drawPolygon(QPolygon([QPoint(c.x() - r // 3, c.y() - r // 2),
-                                    QPoint(c.x() - r // 3, c.y() + r // 2),
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 238))
+            p.drawPolygon(QPolygon([QPoint(c.x() - r // 4, c.y() - r * 4 // 9),
+                                    QPoint(c.x() - r // 4, c.y() + r * 4 // 9),
                                     QPoint(c.x() + r // 2, c.y())]))
         # 길이 배지
         dur = fmt_duration(v["duration"])
         if dur:
             p.setFont(self.f_badge)
-            bw = self.fm_badge.horizontalAdvance(dur) + 10
-            br = QRect(t.right() - bw - 5, t.bottom() - 22, bw, 18)
+            bw = self.fm_badge.horizontalAdvance(dur) + 12
+            br = QRect(t.right() - bw - 6, t.bottom() - 23, bw, 18)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 190))
-            p.drawRoundedRect(br, 4, 4)
-            p.setPen(QColor("#f0f0f0"))
+            p.setBrush(QColor(12, 14, 18, 210))
+            p.drawRoundedRect(br, 5, 5)
+            p.setPen(QColor("#f2f4f8"))
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, dur)
         if v["play_count"]:
             p.setFont(self.f_badge)
-            br = QRect(t.left() + 6, t.top() + 6, 42, 20)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 170))
-            p.drawRoundedRect(br, 4, 4)
-            p.setPen(QColor("#d0d0d0"))
+            br = QRect(t.left() + 7, t.top() + 7, 42, 20)
+            p.setPen(QPen(QColor(255, 255, 255, 24), 1))
+            p.setBrush(QColor(14, 16, 20, 205))
+            p.drawRoundedRect(br, 5, 5)
+            p.setPen(QColor("#e8edf5"))
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, "✓ 봄")
         p.setClipping(False)
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(self.c_border_hover if hover else self.c_border, 1))
+        p.drawRoundedRect(t, 8, 8)
+
         if v["favorite"] or hover:
             st = self._star_rect(t)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 150))
+            p.setPen(QPen(QColor(255, 255, 255, 28), 1))
+            p.setBrush(QColor(12, 14, 18, 175))
             p.drawEllipse(st)
-            p.setPen(theme.ACCENT if v["favorite"] else QColor(255, 255, 255, 170))
+            p.setPen(theme.ACCENT if v["favorite"] else QColor(255, 255, 255, 185))
             p.setFont(self.f_star)
             p.drawText(st, Qt.AlignmentFlag.AlignCenter, "★" if v["favorite"] else "☆")
         if selected:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(theme.ACCENT, 2))
-            p.drawRoundedRect(t.adjusted(-2, -2, 2, 2), 8, 8)
+            p.drawRoundedRect(t.adjusted(-2, -2, 2, 2), 10, 10)
 
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        x, y, w = t.left(), t.bottom() + 6, t.width()
+        x, y, w = t.left(), t.bottom() + 7, t.width()
         lh = self.fm_title.height()
         key = (v["title"], w)
         lines = self._elide.get(key)
@@ -403,18 +456,28 @@ class VideoLibraryWidget(QWidget):
         self.setAcceptDrops(True)
 
         tb = QToolBar()
-        add = QToolButton(text="＋ 영상 폴더 추가")
+        tb.setIconSize(QSize(15, 15))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        add = QToolButton(text="영상 폴더 추가")
+        add.setIcon(icons.icon("folder_plus"))
+        add.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         add.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         add.clicked.connect(self.add_folder)
         self.roots_menu = QMenu(self)
         self.roots_menu.aboutToShow.connect(self._fill_roots_menu)
         add.setMenu(self.roots_menu)
         tb.addWidget(add)
-        tb.addAction("⟳ 새로고침", self.rescan)
+        act_ref = tb.addAction(icons.icon("refresh"), "새로고침", self.rescan)
+        act_ref.setToolTip("영상 폴더 새로고침")
+        ref_btn = tb.widgetForAction(act_ref)
+        if ref_btn:
+            ref_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         tb.addSeparator()
         self.search = QLineEdit(placeholderText="제목·폴더 검색  (Ctrl+F)")
+        self.search.addAction(icons.icon("search", "#7a8290", None, 14), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
-        self.search.setMaximumWidth(320)
+        self.search.setMinimumWidth(180)
+        self.search.setMaximumWidth(280)
         self._search_timer = QTimer(self, singleShot=True, interval=150)
         self._search_timer.timeout.connect(lambda: self.proxy.set_filter(text=self.search.text()))
         self.search.textChanged.connect(lambda _: self._search_timer.start())
@@ -426,6 +489,7 @@ class VideoLibraryWidget(QWidget):
         self.sort_combo.currentIndexChanged.connect(self._sort_combo_changed)
         tb.addWidget(self.sort_combo)
         self.order_btn = QToolButton(checkable=True)
+        self.order_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.order_btn.setChecked(settings.video_sort_desc)
         self.order_btn.toggled.connect(self._apply_sort)
         tb.addWidget(self.order_btn)
@@ -433,30 +497,60 @@ class VideoLibraryWidget(QWidget):
         sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         tb.addWidget(sp)
         self.player_label = QLabel()
-        self.player_label.setStyleSheet("color: #9aa0a8; padding-right: 8px;")
+        self.player_label.setStyleSheet("color: #8c94a3; font-size: 12px; padding-right: 8px;")
         tb.addWidget(self.player_label)
         self.size_slider = QSlider(Qt.Orientation.Horizontal)
         self.size_slider.setRange(160, 420)
         self.size_slider.setValue(settings.video_thumb_size)
-        self.size_slider.setFixedWidth(120)
+        self.size_slider.setFixedWidth(96)
         self.size_slider.setToolTip("썸네일 크기 (Ctrl+휠)")
         self.size_slider.valueChanged.connect(self._set_thumb_size)
         tb.addWidget(self.size_slider)
         g = QActionGroup(self)
-        self.act_grid = QAction("▦ 썸네일", self, checkable=True)
-        self.act_list = QAction("☰ 목록", self, checkable=True)
+        self.act_grid = QAction(icons.icon("grid"), "썸네일", self, checkable=True)
+        self.act_list = QAction(icons.icon("list"), "목록", self, checkable=True)
         for a in (self.act_grid, self.act_list):
             g.addAction(a)
             tb.addAction(a)
         self.act_grid.triggered.connect(lambda: self.set_view("grid"))
         self.act_list.triggered.connect(lambda: self.set_view("list"))
         tb.addSeparator()
-        self.act_update = tb.addAction("⬆ 업데이트", self.update_requested.emit)
+        self.act_update = tb.addAction(icons.icon("update"), "업데이트", self.update_requested.emit)
         self.act_update.setToolTip("GitHub에서 새 버전 확인 및 업데이트")
-        tb.addAction("⚙ 설정", self.settings_requested.emit)
+        self._tb = tb
+        tb.addAction(icons.icon("settings"), "설정", self.settings_requested.emit)
 
+        self._playlists: dict[int, dict] = {}
+        self._active_playlist_id: int | None = None
         self.sidebar = QListWidget(objectName="sidebar")
-        self.sidebar.setFixedWidth(210)
+        self.sidebar.setMouseTracking(True)
+        self.sidebar.setItemDelegate(icons.SidebarDelegate(self.sidebar))
+        self.sidebar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sidebar.customContextMenuRequested.connect(self._sidebar_context_menu)
+        self.group_combo = QComboBox()
+        for k, label in VIDEO_GROUPS:
+            self.group_combo.addItem(label, k)
+        self.group_combo.setCurrentIndex(
+            max(0, self.group_combo.findData(settings.extra.get("video_group_mode", "folder")))
+        )
+        self.group_combo.setToolTip("사이드바 분류 방식")
+        self.group_combo.currentIndexChanged.connect(self._group_mode_changed)
+        add_pl_btn = QToolButton()
+        add_pl_btn.setIcon(icons.icon("plus"))
+        add_pl_btn.setToolTip("새 플레이리스트 만들기")
+        add_pl_btn.clicked.connect(lambda: self.create_playlist())
+        side_top = QHBoxLayout()
+        side_top.setContentsMargins(0, 0, 0, 0)
+        side_top.setSpacing(6)
+        side_top.addWidget(self.group_combo, 1)
+        side_top.addWidget(add_pl_btn)
+        side = QWidget(objectName="sidebarContainer")
+        side.setFixedWidth(226)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(10, 10, 10, 0)
+        sl.setSpacing(6)
+        sl.addLayout(side_top)
+        sl.addWidget(self.sidebar, 1)
         self.sidebar.currentItemChanged.connect(self._sidebar_changed)
         self._sidebar_timer = QTimer(self, singleShot=True, interval=300)
         self._sidebar_timer.timeout.connect(self._rebuild_sidebar)
@@ -496,7 +590,7 @@ class VideoLibraryWidget(QWidget):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(C_TITLE, QHeaderView.ResizeMode.Stretch)
         for col, w in ((C_FAV, 36), (C_FOLDER, 200), (C_DUR, 80), (C_RES, 70), (C_SIZE, 80),
-                       (C_VIEWS, 60), (C_PLAYED, 100), (C_ADDED, 100)):
+                       (C_VIEWS, 60), (C_PLAYED, 100), (C_MTIME, 100), (C_ADDED, 100), (C_TAGS, 140)):
             self.table.setColumnWidth(col, w)
         hh.sectionClicked.connect(self._header_clicked)
         self.table.clicked.connect(lambda i: i.column() == C_FAV and self.toggle_favorite(i.data(ROLE)))
@@ -509,26 +603,82 @@ class VideoLibraryWidget(QWidget):
 
         empty = QWidget()
         el = QVBoxLayout(empty)
+        el.setSpacing(10)
         el.addStretch()
-        msg = QLabel("등록된 영상이 없습니다.\n영상 폴더를 추가하거나 창에 끌어다 놓으세요.\n"
-                     "재생은 팟플레이어(설정에서 다른 프로그램 지정 가능)로 열립니다.", objectName="empty")
+        emblem = QLabel()
+        emblem.setPixmap(icons.app_pixmap(64))
+        emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_empty = QLabel("등록된 영상이 없습니다", objectName="emptyTitle")
+        title_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        msg = QLabel("영상 폴더를 추가하거나 창에 끌어다 놓으세요.\n재생은 팟플레이어(설정에서 다른 프로그램 지정 가능)로 열립니다.",
+                     objectName="empty")
         msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         btn = QPushButton("영상 폴더 추가")
+        btn.setProperty("primary", True)
         btn.setFixedWidth(180)
         btn.clicked.connect(self.add_folder)
+        el.addWidget(emblem)
+        el.addSpacing(4)
+        el.addWidget(title_empty)
         el.addWidget(msg)
-        el.addSpacing(12)
+        el.addSpacing(8)
         el.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
         el.addStretch()
 
         self.stack = QStackedWidget()
         for wdg in (self.grid, self.table, empty):
             self.stack.addWidget(wdg)
+
+        # 플레이리스트 선택 시에만 표시되는 컨텍스트 바
+        self.pl_bar = QFrame(objectName="playlistBar")
+        pbl = QHBoxLayout(self.pl_bar)
+        pbl.setContentsMargins(14, 7, 14, 7)
+        pbl.setSpacing(6)
+        pl_ico = QLabel()
+        pl_ico.setPixmap(icons.icon("playlist", "#e8a33d", None, 16).pixmap(16, 16))
+        self.pl_title = QLabel()
+        pf = self.pl_title.font(); pf.setWeight(QFont.Weight.DemiBold); self.pl_title.setFont(pf)
+        self.pl_play_btn = QPushButton("전체 재생")
+        self.pl_play_btn.setProperty("primary", True)
+        self.pl_play_btn.clicked.connect(self._play_active_playlist)
+        btn_up = QToolButton(text="위로")
+        btn_up.setIcon(icons.icon("arrow_up"))
+        btn_up.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn_up.clicked.connect(lambda: self._move_in_playlist(-1))
+        btn_dn = QToolButton(text="아래로")
+        btn_dn.setIcon(icons.icon("arrow_down"))
+        btn_dn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn_dn.clicked.connect(lambda: self._move_in_playlist(+1))
+        btn_rm = QToolButton(text="목록에서 제거")
+        btn_rm.setIcon(icons.icon("trash"))
+        btn_rm.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn_rm.clicked.connect(self._remove_selected_from_playlist)
+        btn_ren = QToolButton(text="이름 변경")
+        btn_ren.clicked.connect(lambda: self._active_playlist_id and self.rename_playlist(self._active_playlist_id))
+        btn_del = QToolButton(text="삭제")
+        btn_del.clicked.connect(lambda: self._active_playlist_id and self.delete_playlist(self._active_playlist_id))
+        pbl.addWidget(pl_ico)
+        pbl.addWidget(self.pl_title)
+        pbl.addStretch()
+        pbl.addWidget(self.pl_play_btn)
+        pbl.addWidget(btn_up)
+        pbl.addWidget(btn_dn)
+        pbl.addWidget(btn_rm)
+        pbl.addWidget(btn_ren)
+        pbl.addWidget(btn_del)
+        self.pl_bar.hide()
+
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+        right_col.addWidget(self.pl_bar)
+        right_col.addWidget(self.stack, 1)
+
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        body.addWidget(self.sidebar)
-        body.addWidget(self.stack, 1)
+        body.addWidget(side)
+        body.addLayout(right_col, 1)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -537,6 +687,8 @@ class VideoLibraryWidget(QWidget):
 
         QShortcut(QKeySequence.StandardKey.Find, self, self.search.setFocus)
         QShortcut(QKeySequence("Ctrl+D"), self, lambda: self.toggle_favorite(self._current()))
+        QShortcut(QKeySequence("Ctrl+T"), self, self.edit_tags)
+        QShortcut(QKeySequence("Ctrl+A"), self, lambda: self._view_widget().selectAll())
 
         self._view = settings.video_view_mode
         self._apply_sort()
@@ -594,38 +746,89 @@ class VideoLibraryWidget(QWidget):
         if self.model.sort_key in ("duration", "res"):
             self.model.resort()
 
+    def _group_mode(self) -> str:
+        return self.group_combo.currentData()
+
+    def _group_mode_changed(self, _i):
+        self.s.extra["video_group_mode"] = self._group_mode()
+        self.sidebar.setCurrentRow(0)
+        self._rebuild_sidebar()
+
     def _rebuild_sidebar(self):
         self._sidebar_timer.stop()
         cur = self.sidebar.currentItem()
         cur_key = cur.data(Qt.ItemDataRole.UserRole) if cur else ("cat", "all")
+        mode = self._group_mode()
         counts = {"all": 0, "fav": 0, "unwatched": 0, "watched": 0}
         folders: dict[str, int] = {}
+        tags_cnt: dict[str, int] = {}
+        valid_ids = set()
         for v in self.model.rows:
+            valid_ids.add(v["id"])
             counts["all"] += 1
             counts["fav"] += bool(v["favorite"])
             counts["watched" if v["play_count"] else "unwatched"] += 1
             if v["folder"]:
                 top = v["folder"].split("/")[0]
                 folders[top] = folders.get(top, 0) + 1
+            vtags = v.get("_tags") or ()
+            if not vtags:
+                tags_cnt[""] = tags_cnt.get("", 0) + 1
+            else:
+                for t in vtags:
+                    tags_cnt[t] = tags_cnt.get(t, 0) + 1
+        pls = self.db.playlists("video")
+        self._playlists = {p["id"]: p for p in pls}
         self.sidebar.setUpdatesEnabled(False)
         self.sidebar.blockSignals(True)
         self.sidebar.clear()
         select = None
         for k, label in CATEGORIES:
-            it = QListWidgetItem(f"{label}   {counts[k]}")
+            it = QListWidgetItem(label)
             it.setData(Qt.ItemDataRole.UserRole, ("cat", k))
+            it.setData(icons.COUNT_ROLE, counts[k])
             self.sidebar.addItem(it)
             if cur_key == ("cat", k):
                 select = it
-        if folders:
+        if pls:
+            head = QListWidgetItem("플레이리스트")
+            head.setFlags(Qt.ItemFlag.NoItemFlags)
+            head.setData(icons.HEADER_ROLE, True)
+            self.sidebar.addItem(head)
+            for p in pls:
+                cnt = sum(1 for iid in p["item_ids"] if iid in valid_ids)
+                it = QListWidgetItem(p["name"])
+                it.setData(Qt.ItemDataRole.UserRole, ("playlist", p["id"]))
+                it.setData(icons.COUNT_ROLE, cnt)
+                self.sidebar.addItem(it)
+                if cur_key == ("playlist", p["id"]):
+                    select = it
+        if mode == "tag" and tags_cnt:
+            head = QListWidgetItem("태그")
+            head.setFlags(Qt.ItemFlag.NoItemFlags)
+            head.setData(icons.HEADER_ROLE, True)
+            self.sidebar.addItem(head)
+            names = sorted((t for t in tags_cnt if t), key=natural_key)
+            if "" in tags_cnt:
+                names.insert(0, "")
+            for name in names:
+                it = QListWidgetItem(name or "태그 없음")
+                it.setData(Qt.ItemDataRole.UserRole, ("tag", name))
+                it.setData(icons.COUNT_ROLE, tags_cnt[name])
+                if not name:
+                    it.setForeground(theme.SUBTEXT)
+                self.sidebar.addItem(it)
+                if cur_key == ("tag", name):
+                    select = it
+        elif mode == "folder" and folders:
             head = QListWidgetItem("폴더")
             head.setFlags(Qt.ItemFlag.NoItemFlags)
-            head.setForeground(theme.SUBTEXT)
-            f = head.font(); f.setPixelSize(11); head.setFont(f)
+            head.setData(icons.HEADER_ROLE, True)
             self.sidebar.addItem(head)
             for name in sorted(folders, key=natural_key):
-                it = QListWidgetItem(f"{name}   {folders[name]}")
+                it = QListWidgetItem(name)
                 it.setData(Qt.ItemDataRole.UserRole, ("folder", name))
+                it.setData(icons.COUNT_ROLE, folders[name])
                 self.sidebar.addItem(it)
                 if cur_key == ("folder", name):
                     select = it
@@ -637,22 +840,60 @@ class VideoLibraryWidget(QWidget):
     def _sidebar_changed(self, item, _prev):
         if not item:
             return
-        kind, key = item.data(Qt.ItemDataRole.UserRole)
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        kind, key = data
+        if kind == "playlist":
+            p = self._playlists.get(key)
+            if not p:
+                return
+            self._active_playlist_id = key
+            self.model.set_playlist_order(p["item_ids"])
+            self.proxy.set_filter(category="all", folder=None, tag=None, playlist_ids=set(p["item_ids"]))
+            self._update_playlist_bar()
+            return
+        self._active_playlist_id = None
+        self.pl_bar.hide()
+        if self.model.playlist_order is not None:
+            self.model.set_playlist_order(None)
         if kind == "cat":
-            self.proxy.set_filter(category=key, folder=None)
+            self.proxy.set_filter(category=key, folder=None, tag=None, playlist_ids=None)
+        elif kind == "tag":
+            self.proxy.set_filter(category="all", folder=None, tag=key, playlist_ids=None)
         else:
-            self.proxy.set_filter(category="all", folder=key)
+            self.proxy.set_filter(category="all", folder=key, tag=None, playlist_ids=None)
+
+    def _update_playlist_bar(self):
+        p = self._playlists.get(self._active_playlist_id) if self._active_playlist_id else None
+        if not p:
+            self.pl_bar.hide()
+            return
+        vids = self._active_playlist_videos()
+        total_dur = sum(v.get("duration") or 0 for v in vids)
+        dur_txt = f" · {fmt_duration(total_dur)}" if total_dur else ""
+        self.pl_title.setText(f"{p['name']}   ·   {len(vids)}개{dur_txt}")
+        self.pl_play_btn.setEnabled(bool(vids))
+        self.pl_bar.show()
+
+    def _active_playlist_videos(self) -> list[dict]:
+        p = self._playlists.get(self._active_playlist_id) if self._active_playlist_id else None
+        if not p:
+            return []
+        return [v for iid in p["item_ids"] if (v := self.model.get(iid))]
 
     def _sort_combo_changed(self, _idx):
-        if self.sort_combo.currentData() == "views" and not self.order_btn.isChecked():
+        want_desc = self.sort_combo.currentData() in DESC_DEFAULT_SORTS
+        if self.order_btn.isChecked() != want_desc:
             self.order_btn.blockSignals(True)
-            self.order_btn.setChecked(True)
+            self.order_btn.setChecked(want_desc)
             self.order_btn.blockSignals(False)
         self._apply_sort()
 
     def _apply_sort(self, *_):
         key, desc = self.sort_combo.currentData(), self.order_btn.isChecked()
-        self.order_btn.setText("↓ 내림차순" if desc else "↑ 오름차순")
+        self.order_btn.setText("내림차순" if desc else "오름차순")
+        self.order_btn.setIcon(icons.icon("sort_desc" if desc else "sort_asc"))
         self.s.video_sort_key, self.s.video_sort_desc = key, desc
         self.model.set_sort(key, desc)
 
@@ -767,6 +1008,118 @@ class VideoLibraryWidget(QWidget):
             self.model.update(v["id"], thumb_pos=nxt)
         self.status_message.emit("다른 장면으로 썸네일을 다시 만듭니다")
 
+    # ── 태그 & 플레이리스트 ──────────────────────────
+    def edit_tags(self, items: list[dict] | None = None):
+        from .tag_dialog import TagEditDialog
+        items = items or self._selected()
+        if not items:
+            return
+        header = items[0]["title"] if len(items) == 1 else f"선택한 {len(items)}개 영상"
+        dlg = TagEditDialog(header, [v.get("_tags") or [] for v in items], self.db.all_tags(), self)
+        if not dlg.exec():
+            return
+        to_add, to_rem = dlg.result_diff()
+        if not to_add and not to_rem:
+            return
+        ids = [v["id"] for v in items]
+        self.db.set_item_tags("video", ids, to_add, to_rem)
+        tmap = self.db.tags_map("video")
+        for vid in ids:
+            self.model.update(vid, _tags=tmap.get(vid, []))
+        self._rebuild_sidebar()
+        self.status_message.emit(f"{len(ids)}개 영상의 태그를 업데이트했습니다")
+
+    def create_playlist(self, initial_items: list[dict] | None = None) -> int | None:
+        name, ok = QInputDialog.getText(self, "새 플레이리스트", "플레이리스트 이름:")
+        name = name.strip()
+        if not ok or not name:
+            return None
+        pid = self.db.create_playlist("video", name)
+        if initial_items:
+            added = self.db.add_to_playlist(pid, [v["id"] for v in initial_items])
+            self.status_message.emit(f"'{name}' 플레이리스트에 {added}개를 추가했습니다")
+        else:
+            self.status_message.emit(f"'{name}' 플레이리스트를 만들었습니다")
+        self._rebuild_sidebar()
+        self._select_playlist(pid)
+        return pid
+
+    def _select_playlist(self, pid: int):
+        for i in range(self.sidebar.count()):
+            it = self.sidebar.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == ("playlist", pid):
+                self.sidebar.setCurrentItem(it)
+                return
+
+    def _add_items_to_playlist(self, pid: int, items: list[dict]):
+        p = self._playlists.get(pid)
+        added = self.db.add_to_playlist(pid, [v["id"] for v in items])
+        self._rebuild_sidebar()
+        pname = p["name"] if p else "플레이리스트"
+        if added:
+            self.status_message.emit(f"'{pname}'에 {added}개 추가")
+        else:
+            self.status_message.emit(f"선택한 영상이 이미 '{pname}'에 있습니다")
+
+    def _play_active_playlist(self):
+        vids = self._active_playlist_videos()
+        if vids:
+            self.play_items(vids)
+
+    def _move_in_playlist(self, delta: int):
+        if not self._active_playlist_id:
+            return
+        sel = self._selected()
+        if not sel:
+            return
+        new_ids = self.db.move_playlist_items(self._active_playlist_id, [v["id"] for v in sel], delta)
+        self._playlists[self._active_playlist_id]["item_ids"] = new_ids
+        self.model.set_playlist_order(new_ids)
+
+    def _remove_selected_from_playlist(self, items: list[dict] | None = None):
+        if not self._active_playlist_id:
+            return
+        items = items or self._selected()
+        if not items:
+            return
+        self.db.remove_from_playlist(self._active_playlist_id, [v["id"] for v in items])
+        self._rebuild_sidebar()
+        self.status_message.emit(f"플레이리스트에서 {len(items)}개를 제거했습니다")
+
+    def rename_playlist(self, pid: int):
+        p = self._playlists.get(pid)
+        if not p:
+            return
+        name, ok = QInputDialog.getText(self, "플레이리스트 이름 변경", "새 이름:", text=p["name"])
+        name = name.strip()
+        if ok and name and name != p["name"]:
+            self.db.rename_playlist(pid, name)
+            self._rebuild_sidebar()
+
+    def delete_playlist(self, pid: int):
+        p = self._playlists.get(pid)
+        if not p:
+            return
+        ans = QMessageBox.question(self, "플레이리스트 삭제", f"'{p['name']}' 플레이리스트를 삭제할까요?\n(실제 영상 파일은 지워지지 않습니다)")
+        if ans == QMessageBox.StandardButton.Yes:
+            self.db.delete_playlist(pid)
+            self._rebuild_sidebar()
+            self.status_message.emit(f"'{p['name']}' 플레이리스트를 삭제했습니다")
+
+    def _sidebar_context_menu(self, pos: QPoint):
+        item = self.sidebar.itemAt(pos)
+        data = item.data(Qt.ItemDataRole.UserRole) if item else None
+        m = QMenu(self)
+        if data and data[0] == "playlist":
+            pid = data[1]
+            m.addAction("▶ 전체 재생", lambda: (self._select_playlist(pid), self._play_active_playlist()))
+            m.addSeparator()
+            m.addAction("이름 바꾸기…", lambda: self.rename_playlist(pid))
+            m.addAction("삭제", lambda: self.delete_playlist(pid))
+            m.addSeparator()
+        m.addAction("새 플레이리스트 만들기…", lambda: self.create_playlist())
+        m.exec(self.sidebar.viewport().mapToGlobal(pos))
+
     def _context_menu(self, pos: QPoint):
         view = self.sender()
         idx = view.indexAt(pos)
@@ -786,6 +1139,21 @@ class VideoLibraryWidget(QWidget):
         if len(items) == 1:
             m.addAction("즐겨찾기 해제" if clicked["favorite"] else "★ 즐겨찾기 추가",
                         lambda: self.toggle_favorite(clicked))
+        m.addAction(f"태그 편집…  ({len(items)}개)\tCtrl+T", lambda: self.edit_tags(items))
+        pl_menu = m.addMenu("플레이리스트에 추가")
+        tids = {x["id"] for x in items}
+        for pid, p in self._playlists.items():
+            in_all = tids.issubset(p["item_ids"])
+            label = f"✓ {p['name']}" if in_all else p["name"]
+            pl_menu.addAction(label, lambda _=False, _pid=pid: self._add_items_to_playlist(_pid, items))
+        if self._playlists:
+            pl_menu.addSeparator()
+        pl_menu.addAction("+ 새 플레이리스트에 추가…", lambda: self.create_playlist(items))
+        if self._active_playlist_id:
+            m.addAction("위로 이동", lambda: self._move_in_playlist(-1))
+            m.addAction("아래로 이동", lambda: self._move_in_playlist(+1))
+            m.addAction("이 플레이리스트에서 제거", lambda: self._remove_selected_from_playlist(items))
+        m.addSeparator()
         watched_all = all(v["play_count"] for v in items)
         m.addAction("안 본 것으로 표시" if watched_all else "본 것으로 표시",
                     lambda: self._set_watched(items, not watched_all))
@@ -827,8 +1195,14 @@ class VideoLibraryWidget(QWidget):
             self.rescan()
 
     def set_update_available(self, tag: str):
-        self.act_update.setText(f"⬆ {tag} 업데이트")
+        self.act_update.setText(f"{tag} 업데이트")
+        self.act_update.setIcon(icons.icon("update", "#e8a33d"))
         self.act_update.setToolTip(f"새 버전 {tag} 을 사용할 수 있습니다")
+        btn = self._tb.widgetForAction(self.act_update)
+        if btn:
+            btn.setProperty("updateBadge", True)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def shutdown(self):
         if self.scanner:

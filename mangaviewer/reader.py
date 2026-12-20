@@ -4,19 +4,20 @@ from __future__ import annotations
 import bisect
 import time
 from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
-                            QSizeF, Qt, QTimer, Signal)
+                            QSize, QSizeF, Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import theme
+from . import icons, theme
 from .cache import ByteLRU
 from .db import Database
 from .pageworker import PageWorker
 
 DEFAULT_SIZE = (1000, 1414)
-READER_BG = QColor("#0d0e10")
+READER_BG = QColor("#0b0c0f")
+_KEEP_PLAYLIST = object()
 
 
 class PageCanvas(QWidget):
@@ -120,6 +121,7 @@ class ReaderWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.comic: dict | None = None
+        self.playlist: list[dict] | None = None
         self.token = -1
         self.sizes: list[tuple[int, int]] = []
         self.spreads: list[list[int]] = []
@@ -139,14 +141,14 @@ class ReaderWidget(QWidget):
         self.upscale_status = ""
 
         # 상단 바
-        self.top = QFrame()
-        self.top.setStyleSheet("QFrame { background: #1b1d22; } QLabel { color: #e6e6e6; }")
+        self.top = QFrame(objectName="readerTop")
         tl = QHBoxLayout(self.top)
-        tl.setContentsMargins(8, 4, 8, 4)
-        back = self._btn("← 서재", self.close_reader, "서재로 돌아가기 (Esc)")
+        tl.setContentsMargins(10, 6, 10, 6)
+        tl.setSpacing(6)
+        back = self._btn("서재", self.close_reader, "서재로 돌아가기 (Esc)", icon_name="arrow_left")
         tl.addWidget(back)
         self.title = QLabel()
-        f = self.title.font(); f.setPixelSize(14); f.setBold(True); self.title.setFont(f)
+        f = self.title.font(); f.setPixelSize(13.5); f.setWeight(QFont.Weight.DemiBold); self.title.setFont(f)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         tl.addWidget(self.title, 1)
 
@@ -168,17 +170,20 @@ class ReaderWidget(QWidget):
         self.fit_combo.setToolTip("맞춤 방식 (F 키로 순환)")
         self.fit_combo.currentIndexChanged.connect(lambda i: self.set_fit(self.fit_combo.itemData(i)))
         tl.addWidget(self.fit_combo)
-        self.up_btn = self._btn("AI 업스케일", self.toggle_upscale, "업스케일 켜기/끄기 (U)", checkable=True)
+        self.up_btn = self._btn("AI 업스케일", self.toggle_upscale, "업스케일 켜기/끄기 (U)",
+                                checkable=True, icon_name="sparkle")
         tl.addWidget(self.up_btn)
-        self.slide_btn = self._btn("", self.toggle_slideshow, "자동 넘김 켜기/끄기 (P)  ·  간격 조절: , .")
+        self.slide_btn = self._btn("", self.toggle_slideshow, "자동 넘김 켜기/끄기 (P)  ·  간격 조절: , .",
+                                   icon_name="play")
         self.slide_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.slide_menu = QMenu(self)
         self.slide_menu.aboutToShow.connect(self._fill_slide_menu)
         self.slide_btn.setMenu(self.slide_menu)
         tl.addWidget(self.slide_btn)
-        self.fav_btn = self._btn("☆", self.toggle_favorite, "즐겨찾기 (S)")
+        self.fav_btn = self._btn("", self.toggle_favorite, "즐겨찾기 (S)", icon_name="star")
         tl.addWidget(self.fav_btn)
-        tl.addWidget(self._btn("⛶", self.fullscreen_requested.emit, "전체 화면 (Enter / 가운데 더블클릭)"))
+        tl.addWidget(self._btn("", self.fullscreen_requested.emit,
+                               "전체 화면 (Enter / 가운데 더블클릭)", icon_name="fullscreen"))
 
         # 페이지 영역
         self.canvas = PageCanvas(self)
@@ -189,7 +194,7 @@ class ReaderWidget(QWidget):
         self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("QScrollArea { background: #0d0e10; }")
+        self.scroll.setStyleSheet("QScrollArea { background: #0b0c0f; }")
         self.scroll.verticalScrollBar().setSingleStep(40)
         self.scroll.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.scroll.horizontalScrollBar().valueChanged.connect(lambda _: self.schedule())
@@ -199,25 +204,26 @@ class ReaderWidget(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         # 하단 바
-        self.bottom = QFrame()
-        self.bottom.setStyleSheet("QFrame { background: #1b1d22; } QLabel { color: #9aa0a8; }")
+        self.bottom = QFrame(objectName="readerBottom")
         bl = QHBoxLayout(self.bottom)
-        bl.setContentsMargins(12, 6, 12, 6)
-        self.prev_vol = self._btn("⏮", lambda: self.open_volume(-1), "이전 권 ([)")
-        self.next_vol = self._btn("⏭", lambda: self.open_volume(+1), "다음 권 (])")
+        bl.setContentsMargins(12, 7, 12, 7)
+        bl.setSpacing(8)
+        self.prev_vol = self._btn("", lambda: self.open_volume(-1), "이전 권 ([)", icon_name="prev_vol")
+        self.next_vol = self._btn("", lambda: self.open_volume(+1), "다음 권 (])", icon_name="next_vol")
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.slider.setTracking(False)
         self.slider.valueChanged.connect(lambda v: self.goto_page(v - 1))
         self.slider.sliderMoved.connect(lambda v: self.page_label.setText(f"{v} / {len(self.sizes)}"))
-        self.page_label = QLabel()
-        self.page_label.setMinimumWidth(90)
+        self.page_label = QLabel(objectName="pagePill")
+        self.page_label.setMinimumWidth(84)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.page_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.page_label.setToolTip("클릭해서 쪽 이동 (G)")
         self.page_label.mousePressEvent = lambda e: self.ask_goto()
-        self.method_label = QLabel()
-        self.method_label.setMinimumWidth(150)
+        self.method_label = QLabel(objectName="methodBadge")
+        self.method_label.setMinimumWidth(130)
+        self.method_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bl.addWidget(self.prev_vol)
         bl.addWidget(self.slider, 1)
         bl.addWidget(self.next_vol)
@@ -255,19 +261,26 @@ class ReaderWidget(QWidget):
 
         self._sync_controls()
 
-    def _btn(self, text, slot, tip="", checkable=False):
+    def _btn(self, text, slot, tip="", checkable=False, icon_name: str | None = None):
         b = QToolButton(text=text)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         b.setCheckable(checkable)
         b.setToolTip(tip)
         b.setAutoRaise(True)
+        b.setIconSize(QSize(15, 15))
+        if icon_name:
+            b.setIcon(icons.icon(icon_name))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon if text
+                                 else Qt.ToolButtonStyle.ToolButtonIconOnly)
         if slot:
             b.clicked.connect(slot)
         return b
 
     # ── 열기 / 닫기 ────────────────────────────────────
-    def open_comic(self, comic: dict, from_start=False, start: int | None = None):
+    def open_comic(self, comic: dict, from_start=False, start: int | None = None, playlist=_KEEP_PLAYLIST):
         self.save_progress()
+        if playlist is not _KEEP_PLAYLIST:
+            self.playlist = list(playlist) if playlist else None
         self.comic = dict(comic)
         n = comic["page_count"]
         if start is None:
@@ -649,7 +662,7 @@ class ReaderWidget(QWidget):
     def _sibling(self, step: int) -> dict | None:
         if not self.comic:
             return None
-        sib = self.db.siblings(self.comic)
+        sib = self.playlist if self.playlist else self.db.siblings(self.comic)
         ids = [c["id"] for c in sib]
         if self.comic["id"] not in ids:
             return None
@@ -674,7 +687,10 @@ class ReaderWidget(QWidget):
     def open_volume(self, step: int):
         sib = self._sibling(step)
         if sib is None:
-            self.show_toast("이 폴더에 " + ("다음" if step > 0 else "이전") + " 권이 없습니다.")
+            if self.playlist:
+                self.show_toast("플레이리스트의 " + ("마지막" if step > 0 else "첫") + " 권입니다.")
+            else:
+                self.show_toast("이 폴더에 " + ("다음" if step > 0 else "이전") + " 권이 없습니다.")
             return
         self.save_progress()
         sib = self.db.get(sib["id"]) or sib
@@ -940,18 +956,18 @@ class ReaderWidget(QWidget):
         self.up_btn.setChecked(self.s.upscale_enabled)
         running = self._slide_timer.isActive()
         iv = f"{self.s.slideshow_interval:g}초"
-        self.slide_btn.setText(f"⏸ 자동 {iv}" if running else f"▶ 자동 넘김")
+        self.slide_btn.setText(f"자동 {iv}" if running else "자동 넘김")
+        self.slide_btn.setIcon(icons.icon("pause", "#e8a33d") if running else icons.icon("play"))
         self.slide_btn.setStyleSheet(f"color: {theme.ACCENT.name()};" if running else "")
         fav = bool(self.comic and self.comic["favorite"])
-        self.fav_btn.setText("★" if fav else "☆")
-        self.fav_btn.setStyleSheet(f"color: {theme.ACCENT.name()};" if fav else "")
+        self.fav_btn.setIcon(icons.icon("star_filled", "#e8a33d") if fav else icons.icon("star"))
         n = len(self.sizes)
         self.slider.blockSignals(True)
         self.slider.setRange(1, max(1, n))
         inverted = self.s.direction == "rtl" and self.s.page_mode != "webtoon"
         self.slider.setInvertedAppearance(inverted)
         # 오른쪽부터 읽을 때는 진행 막대도 오른쪽에서 채워지도록 색을 맞바꾼다
-        done, rest = theme.ACCENT.name(), "#3a3f49"
+        done, rest = theme.ACCENT.name(), "#303644"
         if inverted:
             done, rest = rest, done
         self.slider.setStyleSheet(

@@ -27,7 +27,7 @@ class Settings:
     # 라이브러리
     view_mode: str = "grid"            # grid | list
     thumb_size: int = 160              # 표지 너비(px)
-    sort_key: str = "title"            # title | author | added | read | views | progress
+    sort_key: str = "title"            # title | author | mtime | added | read | views | progress
     sort_desc: bool = False
 
     # 리더

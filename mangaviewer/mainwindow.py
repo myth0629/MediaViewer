@@ -1,6 +1,7 @@
-from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtCore import QByteArray, QSize, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QTabWidget
 
+from . import icons, theme
 from .config import Settings
 from .db import Database
 from .library import LibraryWidget
@@ -15,8 +16,10 @@ from .videos import VideoLibraryWidget
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("만화 뷰어")
+        self.setWindowTitle("MediaViewer")
+        self.setWindowIcon(icons.app_icon())
         self.resize(1400, 900)
+        theme.apply_dark_titlebar(self)
         self.settings = Settings.load()
         self.db = Database()
         self.worker = PageWorker()
@@ -31,9 +34,10 @@ class MainWindow(QMainWindow):
         self.reader = ReaderWidget(self.db, self.settings, self.worker)
         self.tabs = QTabWidget(objectName="mainTabs")
         self.tabs.setDocumentMode(True)
+        self.tabs.setIconSize(QSize(16, 16))
         self.tabs.tabBar().setDrawBase(False)
-        self.tabs.addTab(self.library, "📚  만화")
-        self.tabs.addTab(self.videos, "🎬  영상")
+        self.tabs.addTab(self.library, icons.icon("book"), "만화")
+        self.tabs.addTab(self.videos, icons.icon("film"), "영상")
         self.tabs.setCurrentIndex(self.settings.last_tab if self.settings.last_tab in (0, 1) else 0)
         self.tabs.currentChanged.connect(lambda i: setattr(self.settings, "last_tab", i))
         self.stack = QStackedWidget()
@@ -96,9 +100,9 @@ class MainWindow(QMainWindow):
         n = len(self.library.model.rows)
         self.statusBar().showMessage(f"만화 {n}권" + (f" · {changed}건 갱신" if changed else ""), 5000)
 
-    def open_comic(self, comic, from_start):
+    def open_comic(self, comic, from_start, playlist=None):
         self.stack.setCurrentWidget(self.reader)
-        self.reader.open_comic(comic, from_start)
+        self.reader.open_comic(comic, from_start, playlist=playlist)
         if self.settings.extra.get("fullscreen_on_open"):
             self.toggle_fullscreen()
 

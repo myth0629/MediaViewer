@@ -18,7 +18,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QVBoxLayout)
 
-from . import GITHUB_REPO, __version__
+from . import GITHUB_REPO, __version__, icons, theme
 
 
 @dataclass
@@ -297,7 +297,8 @@ class UpdateDialog(QDialog):
     def __init__(self, release: ReleaseInfo | None = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("업데이트 확인")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
+        theme.apply_dark_titlebar(self)
         self.release: ReleaseInfo | None = release
         self._checker: UpdateChecker | None = None
         self._downloader: InstallerDownloader | None = None
@@ -306,17 +307,29 @@ class UpdateDialog(QDialog):
         self._repo_dir = git_repo_root()
 
         mode_text = "설치 버전" if is_frozen() else ("소스 실행 (Git)" if self._repo_dir else "소스 실행")
-        self.ver_label = QLabel(f"현재 버전: v{__version__}  ·  {mode_text}")
-        self.ver_label.setStyleSheet("color: #9aa0a8;")
+        head_row = QHBoxLayout()
+        head_row.setSpacing(12)
+        logo = QLabel()
+        logo.setPixmap(icons.app_pixmap(44))
+        head_row.addWidget(logo, 0, Qt.AlignmentFlag.AlignTop)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        self.ver_label = QLabel(f"MediaViewer v{__version__}  ·  {mode_text}")
+        self.ver_label.setStyleSheet("color: #8c94a3; font-size: 12px;")
 
         self.status_label = QLabel("최신 버전을 확인하는 중…")
         self.status_label.setWordWrap(True)
         f = self.status_label.font()
         f.setBold(True)
+        f.setPixelSize(14)
         self.status_label.setFont(f)
+        title_col.addWidget(self.status_label)
+        title_col.addWidget(self.ver_label)
+        head_row.addLayout(title_col, 1)
 
         self.notes = QPlainTextEdit()
         self.notes.setReadOnly(True)
+        self.notes.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.notes.setMinimumHeight(150)
         self.notes.setPlaceholderText("릴리스 노트가 없습니다.")
         self.notes.hide()
@@ -327,18 +340,21 @@ class UpdateDialog(QDialog):
 
         # 버튼 영역
         self.update_btn = QPushButton("지금 업데이트")
+        self.update_btn.setProperty("primary", True)
         self.update_btn.clicked.connect(self._start_installer_update)
         self.update_btn.hide()
 
-        self.git_btn = QPushButton("Git으로 업데이트 (git pull)")
+        self.git_btn = QPushButton("Git 업데이트")
+        self.git_btn.setToolTip("git pull --ff-only 로 최신 코드를 내려받습니다")
         self.git_btn.clicked.connect(self._start_git_pull)
         self.git_btn.hide()
 
         self.restart_btn = QPushButton("지금 재시작")
+        self.restart_btn.setProperty("primary", True)
         self.restart_btn.clicked.connect(self._restart_source)
         self.restart_btn.hide()
 
-        self.open_btn = QPushButton("릴리스 페이지 열기")
+        self.open_btn = QPushButton("릴리스 페이지")
         self.open_btn.clicked.connect(self._open_release_page)
         self.open_btn.hide()
 
@@ -349,6 +365,7 @@ class UpdateDialog(QDialog):
         self.close_btn.clicked.connect(self.reject)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         btn_row.addWidget(self.recheck_btn)
         btn_row.addWidget(self.open_btn)
         btn_row.addStretch()
@@ -358,9 +375,9 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.close_btn)
 
         lay = QVBoxLayout(self)
-        lay.setSpacing(10)
-        lay.addWidget(self.ver_label)
-        lay.addWidget(self.status_label)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        lay.addLayout(head_row)
         lay.addWidget(self.notes)
         lay.addWidget(self.progress)
         lay.addLayout(btn_row)
@@ -430,7 +447,7 @@ class UpdateDialog(QDialog):
             self.notes.show()
         self.open_btn.show()
         if self._repo_dir:
-            self.git_btn.setText("Git 최신 코드 받기 (git pull)")
+            self.git_btn.setText("Git 업데이트")
             self.git_btn.show()
 
     def _on_check_failed(self, msg: str):
@@ -438,7 +455,7 @@ class UpdateDialog(QDialog):
         self.status_label.setText(msg)
         self.open_btn.show()
         if self._repo_dir:
-            self.git_btn.setText("Git으로 직접 업데이트 (git pull)")
+            self.git_btn.setText("Git 업데이트")
             self.git_btn.show()
 
     def _open_release_page(self):

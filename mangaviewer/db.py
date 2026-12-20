@@ -49,6 +49,40 @@ CREATE TABLE IF NOT EXISTS videos (
     last_played REAL
 );
 CREATE INDEX IF NOT EXISTS idx_videos_root ON videos(root);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS comic_tags (
+    comic_id INTEGER NOT NULL,
+    tag_id   INTEGER NOT NULL,
+    PRIMARY KEY (comic_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_comic_tags_tag ON comic_tags(tag_id);
+
+CREATE TABLE IF NOT EXISTS video_tags (
+    video_id INTEGER NOT NULL,
+    tag_id   INTEGER NOT NULL,
+    PRIMARY KEY (video_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_video_tags_tag ON video_tags(tag_id);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,               -- comic | video
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playlists_kind ON playlists(kind);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
 """
 
 
@@ -86,8 +120,10 @@ class Database:
         self.conn.commit()
 
     def remove_root(self, path: str):
+        ids = [r[0] for r in self.conn.execute("SELECT id FROM comics WHERE root=?", (path,))]
         self.conn.execute("DELETE FROM roots WHERE path=?", (path,))
         self.conn.execute("DELETE FROM comics WHERE root=?", (path,))
+        self._cleanup_refs("comic", ids)
         self.conn.commit()
 
     # ── comics ─────────────────────────────────────────
@@ -124,7 +160,12 @@ class Database:
         self.conn.commit()
 
     def delete_paths(self, paths):
+        paths = list(paths)
+        if not paths:
+            return
+        ids = [r[0] for p in paths for r in self.conn.execute("SELECT id FROM comics WHERE path=?", (p,))]
         self.conn.executemany("DELETE FROM comics WHERE path=?", [(p,) for p in paths])
+        self._cleanup_refs("comic", ids)
 
     def commit(self):
         self.conn.commit()
@@ -159,6 +200,7 @@ class Database:
 
     def remove(self, comic_id: int):
         self.conn.execute("DELETE FROM comics WHERE id=?", (comic_id,))
+        self._cleanup_refs("comic", [comic_id])
         self.conn.commit()
 
     def siblings(self, comic: dict) -> list[dict]:
@@ -185,8 +227,10 @@ class Database:
         self.conn.commit()
 
     def remove_video_root(self, path: str):
+        ids = [r[0] for r in self.conn.execute("SELECT id FROM videos WHERE root=?", (path,))]
         self.conn.execute("DELETE FROM video_roots WHERE path=?", (path,))
         self.conn.execute("DELETE FROM videos WHERE root=?", (path,))
+        self._cleanup_refs("video", ids)
         self.conn.commit()
 
     def video_mtimes_under(self, root: str) -> dict[str, float]:
@@ -209,7 +253,12 @@ class Database:
         return dict(r) if r else None
 
     def delete_video_paths(self, paths):
+        paths = list(paths)
+        if not paths:
+            return
+        ids = [r[0] for p in paths for r in self.conn.execute("SELECT id FROM videos WHERE path=?", (p,))]
         self.conn.executemany("DELETE FROM videos WHERE path=?", [(p,) for p in paths])
+        self._cleanup_refs("video", ids)
 
     def all_videos(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM videos")]
@@ -240,3 +289,190 @@ class Database:
     def set_video_thumb_pos(self, vid: int, pos: float):
         self.conn.execute("UPDATE videos SET thumb_pos=? WHERE id=?", (pos, vid))
         self.conn.commit()
+
+    # ── 태그 ─────────────────────────────────────────
+    @staticmethod
+    def _tag_table(kind: str) -> tuple[str, str]:
+        if kind == "comic":
+            return "comic_tags", "comic_id"
+        if kind == "video":
+            return "video_tags", "video_id"
+        raise ValueError(f"알 수 없는 kind: {kind}")
+
+    def _cleanup_refs(self, kind: str, item_ids: list[int]):
+        if not item_ids:
+            return
+        tbl, col = self._tag_table(kind)
+        self.conn.executemany(f"DELETE FROM {tbl} WHERE {col}=?", [(i,) for i in item_ids])
+        self.conn.executemany(
+            "DELETE FROM playlist_items WHERE item_id=? AND playlist_id IN "
+            "(SELECT id FROM playlists WHERE kind=?)",
+            [(i, kind) for i in item_ids],
+        )
+        self._prune_unused_tags()
+
+    def _prune_unused_tags(self):
+        self.conn.execute(
+            "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM comic_tags UNION SELECT tag_id FROM video_tags)"
+        )
+
+    def all_tags(self, kind: str | None = None) -> list[str]:
+        if kind is None:
+            rows = self.conn.execute("SELECT name FROM tags").fetchall()
+        else:
+            tbl, _ = self._tag_table(kind)
+            rows = self.conn.execute(
+                f"SELECT DISTINCT t.name FROM tags t JOIN {tbl} j ON t.id = j.tag_id"
+            ).fetchall()
+        return sorted((r[0] for r in rows), key=natural_key)
+
+    def tags_map(self, kind: str) -> dict[int, list[str]]:
+        tbl, col = self._tag_table(kind)
+        out: dict[int, list[str]] = {}
+        for item_id, name in self.conn.execute(
+            f"SELECT j.{col}, t.name FROM {tbl} j JOIN tags t ON t.id = j.tag_id"
+        ):
+            out.setdefault(item_id, []).append(name)
+        for v in out.values():
+            v.sort(key=natural_key)
+        return out
+
+    def _ensure_tag_id(self, name: str) -> int:
+        self.conn.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", (name,))
+        row = self.conn.execute("SELECT id FROM tags WHERE name=?", (name,)).fetchone()
+        return int(row[0])
+
+    def set_item_tags(self, kind: str, item_ids: list[int], add: list[str] = (), remove: list[str] = ()):
+        """선택한 항목들에 태그를 일괄 추가/제거."""
+        if not item_ids:
+            return
+        tbl, col = self._tag_table(kind)
+        clean_add = []
+        seen = set()
+        for raw in add:
+            n = raw.strip().lstrip("#").strip()
+            if n and n.casefold() not in seen:
+                seen.add(n.casefold())
+                clean_add.append(n)
+        clean_rem = [raw.strip().lstrip("#").strip() for raw in remove if raw.strip().lstrip("#").strip()]
+
+        for name in clean_add:
+            tid = self._ensure_tag_id(name)
+            self.conn.executemany(
+                f"INSERT OR IGNORE INTO {tbl}({col}, tag_id) VALUES (?, ?)",
+                [(iid, tid) for iid in item_ids],
+            )
+        for name in clean_rem:
+            row = self.conn.execute("SELECT id FROM tags WHERE name=?", (name,)).fetchone()
+            if row:
+                tid = int(row[0])
+                self.conn.executemany(
+                    f"DELETE FROM {tbl} WHERE {col}=? AND tag_id=?",
+                    [(iid, tid) for iid in item_ids],
+                )
+        if clean_rem:
+            self._prune_unused_tags()
+        self.conn.commit()
+
+    # ── 플레이리스트 ──────────────────────────────────
+    def playlists(self, kind: str) -> list[dict]:
+        pls = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM playlists WHERE kind=? ORDER BY created_at, id", (kind,)
+        )]
+        by_id = {p["id"]: p for p in pls}
+        for p in pls:
+            p["item_ids"] = []
+        if by_id:
+            for pid, iid in self.conn.execute(
+                "SELECT pi.playlist_id, pi.item_id FROM playlist_items pi "
+                "JOIN playlists p ON p.id = pi.playlist_id "
+                "WHERE p.kind=? ORDER BY pi.playlist_id, pi.position, pi.item_id",
+                (kind,),
+            ):
+                if pid in by_id:
+                    by_id[pid]["item_ids"].append(iid)
+        return pls
+
+    def create_playlist(self, kind: str, name: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO playlists(name, kind, created_at) VALUES (?, ?, ?)",
+            (name.strip(), kind, time.time()),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def rename_playlist(self, playlist_id: int, name: str):
+        self.conn.execute("UPDATE playlists SET name=? WHERE id=?", (name.strip(), playlist_id))
+        self.conn.commit()
+
+    def delete_playlist(self, playlist_id: int):
+        self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=?", (playlist_id,))
+        self.conn.execute("DELETE FROM playlists WHERE id=?", (playlist_id,))
+        self.conn.commit()
+
+    def add_to_playlist(self, playlist_id: int, item_ids: list[int]) -> int:
+        if not item_ids:
+            return 0
+        existing = {r[0] for r in self.conn.execute(
+            "SELECT item_id FROM playlist_items WHERE playlist_id=?", (playlist_id,)
+        )}
+        pos_row = self.conn.execute(
+            "SELECT COALESCE(MAX(position), -1) FROM playlist_items WHERE playlist_id=?", (playlist_id,)
+        ).fetchone()
+        pos = int(pos_row[0]) + 1
+        added = 0
+        for iid in item_ids:
+            if iid not in existing:
+                existing.add(iid)
+                self.conn.execute(
+                    "INSERT INTO playlist_items(playlist_id, item_id, position) VALUES (?, ?, ?)",
+                    (playlist_id, iid, pos),
+                )
+                pos += 1
+                added += 1
+        self.conn.commit()
+        return added
+
+    def remove_from_playlist(self, playlist_id: int, item_ids: list[int]):
+        if not item_ids:
+            return
+        self.conn.executemany(
+            "DELETE FROM playlist_items WHERE playlist_id=? AND item_id=?",
+            [(playlist_id, iid) for iid in item_ids],
+        )
+        self._compact_playlist(playlist_id)
+        self.conn.commit()
+
+    def _compact_playlist(self, playlist_id: int):
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT item_id FROM playlist_items WHERE playlist_id=? ORDER BY position, item_id",
+            (playlist_id,),
+        )]
+        self.conn.executemany(
+            "UPDATE playlist_items SET position=? WHERE playlist_id=? AND item_id=?",
+            [(idx, playlist_id, iid) for idx, iid in enumerate(ids)],
+        )
+
+    def move_playlist_items(self, playlist_id: int, item_ids: list[int], delta: int) -> list[int]:
+        """선택한 항목들을 플레이리스트 안에서 위(delta<0) 또는 아래(delta>0)로 한 칸 이동."""
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT item_id FROM playlist_items WHERE playlist_id=? ORDER BY position, item_id",
+            (playlist_id,),
+        )]
+        sel = set(item_ids)
+        if not ids or not sel or delta == 0:
+            return ids
+        if delta < 0:
+            for i in range(1, len(ids)):
+                if ids[i] in sel and ids[i - 1] not in sel:
+                    ids[i - 1], ids[i] = ids[i], ids[i - 1]
+        else:
+            for i in range(len(ids) - 2, -1, -1):
+                if ids[i] in sel and ids[i + 1] not in sel:
+                    ids[i], ids[i + 1] = ids[i + 1], ids[i]
+        self.conn.executemany(
+            "UPDATE playlist_items SET position=? WHERE playlist_id=? AND item_id=?",
+            [(idx, playlist_id, iid) for idx, iid in enumerate(ids)],
+        )
+        self.conn.commit()
+        return ids

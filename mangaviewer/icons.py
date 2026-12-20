@@ -1,0 +1,388 @@
+"""앱 아이콘 로더, 벡터 UI 아이콘(QPainter), 사이드바 델리게이트."""
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QStyle, QStyledItemDelegate
+
+COUNT_ROLE = Qt.ItemDataRole.UserRole + 2
+HEADER_ROLE = Qt.ItemDataRole.UserRole + 3
+
+_ICON_CACHE: dict[tuple, QIcon] = {}
+_APP_ICON: QIcon | None = None
+
+
+def _asset_path(name: str) -> Path:
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        cand = base / "mangaviewer" / "assets" / name
+        if cand.exists():
+            return cand
+    return Path(__file__).resolve().parent / "assets" / name
+
+
+def app_icon() -> QIcon:
+    global _APP_ICON
+    if _APP_ICON is None:
+        ic = QIcon()
+        for fname in ("icon.ico", "icon.png"):
+            p = _asset_path(fname)
+            if p.exists():
+                ic.addFile(str(p))
+        _APP_ICON = ic
+    return _APP_ICON
+
+
+def app_pixmap(size: int = 64) -> QPixmap:
+    p = _asset_path("icon.png")
+    if p.exists():
+        pm = QPixmap(str(p))
+        if not pm.isNull():
+            return pm.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+    return QPixmap()
+
+
+# ── 벡터 아이콘 (24×24 좌표계, 1.75px 스트로크) ─────────────
+def _draw_glyph(p: QPainter, name: str, color: QColor):
+    pen = QPen(color, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if name == "book":
+        # 열린 책
+        path = QPainterPath()
+        path.moveTo(12, 6.5)
+        path.cubicTo(9.5, 5.2, 6.2, 5.2, 3.5, 6.2)
+        path.lineTo(3.5, 18.2)
+        path.cubicTo(6.2, 17.2, 9.5, 17.2, 12, 18.8)
+        path.cubicTo(14.5, 17.2, 17.8, 17.2, 20.5, 18.2)
+        path.lineTo(20.5, 6.2)
+        path.cubicTo(17.8, 5.2, 14.5, 5.2, 12, 6.5)
+        p.drawPath(path)
+        p.drawLine(QPointF(12, 6.5), QPointF(12, 18.8))
+
+    elif name == "film":
+        # 미니멀 비디오 프레임 + 재생 삼각형
+        p.drawRoundedRect(QRectF(3.2, 4.8, 17.6, 14.4), 3.0, 3.0)
+        tri = QPainterPath()
+        tri.moveTo(10.0, 8.8)
+        tri.lineTo(15.6, 12.0)
+        tri.lineTo(10.0, 15.2)
+        tri.closeSubpath()
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(tri)
+
+    elif name == "folder_plus":
+        path = QPainterPath()
+        path.moveTo(3.2, 7.2)
+        path.lineTo(3.2, 18.2)
+        path.quadTo(3.2, 19.5, 4.5, 19.5)
+        path.lineTo(19.5, 19.5)
+        path.quadTo(20.8, 19.5, 20.8, 18.2)
+        path.lineTo(20.8, 9.2)
+        path.quadTo(20.8, 7.9, 19.5, 7.9)
+        path.lineTo(11.8, 7.9)
+        path.lineTo(9.8, 5.5)
+        path.lineTo(4.5, 5.5)
+        path.quadTo(3.2, 5.5, 3.2, 7.2)
+        p.drawPath(path)
+        p.drawLine(QPointF(12, 11.2), QPointF(12, 16.2))
+        p.drawLine(QPointF(9.5, 13.7), QPointF(14.5, 13.7))
+
+    elif name == "refresh":
+        p.drawArc(QRectF(4.5, 4.5, 15.0, 15.0), 35 * 16, 290 * 16)
+        p.drawLine(QPointF(17.2, 4.6), QPointF(18.5, 8.4))
+        p.drawLine(QPointF(14.5, 8.2), QPointF(18.5, 8.4))
+
+    elif name == "search":
+        p.drawEllipse(QPointF(10.5, 10.5), 6.0, 6.0)
+        p.drawLine(QPointF(15.0, 15.0), QPointF(19.8, 19.8))
+
+    elif name == "grid":
+        for x in (4.2, 13.3):
+            for y in (4.2, 13.3):
+                p.drawRoundedRect(QRectF(x, y, 6.5, 6.5), 1.6, 1.6)
+
+    elif name == "list":
+        for y in (6.5, 12.0, 17.5):
+            p.drawLine(QPointF(8.2, y), QPointF(19.8, y))
+            p.drawPoint(QPointF(4.6, y))
+
+    elif name == "sort_asc":
+        p.drawLine(QPointF(8.0, 18.5), QPointF(8.0, 5.5))
+        p.drawLine(QPointF(4.8, 8.7), QPointF(8.0, 5.5))
+        p.drawLine(QPointF(11.2, 8.7), QPointF(8.0, 5.5))
+        p.drawLine(QPointF(14.2, 7.5), QPointF(19.5, 7.5))
+        p.drawLine(QPointF(14.2, 12.0), QPointF(18.0, 12.0))
+        p.drawLine(QPointF(14.2, 16.5), QPointF(16.5, 16.5))
+
+    elif name == "sort_desc":
+        p.drawLine(QPointF(8.0, 5.5), QPointF(8.0, 18.5))
+        p.drawLine(QPointF(4.8, 15.3), QPointF(8.0, 18.5))
+        p.drawLine(QPointF(11.2, 15.3), QPointF(8.0, 18.5))
+        p.drawLine(QPointF(14.2, 7.5), QPointF(19.5, 7.5))
+        p.drawLine(QPointF(14.2, 12.0), QPointF(18.0, 12.0))
+        p.drawLine(QPointF(14.2, 16.5), QPointF(16.5, 16.5))
+
+    elif name == "update":
+        p.drawEllipse(QPointF(12.0, 12.0), 8.2, 8.2)
+        p.drawLine(QPointF(12.0, 15.8), QPointF(12.0, 8.2))
+        p.drawLine(QPointF(8.8, 11.2), QPointF(12.0, 8.2))
+        p.drawLine(QPointF(15.2, 11.2), QPointF(12.0, 8.2))
+
+    elif name == "settings":
+        p.drawEllipse(QPointF(12.0, 12.0), 3.1, 3.1)
+        for i in range(8):
+            a = i * math.pi / 4.0
+            r1, r2 = 6.2, 8.4
+            p.drawLine(QPointF(12 + math.cos(a) * r1, 12 + math.sin(a) * r1),
+                       QPointF(12 + math.cos(a) * r2, 12 + math.sin(a) * r2))
+        p.drawEllipse(QPointF(12.0, 12.0), 6.3, 6.3)
+
+    elif name == "arrow_left":
+        p.drawLine(QPointF(18.5, 12.0), QPointF(5.5, 12.0))
+        p.drawLine(QPointF(10.8, 6.8), QPointF(5.5, 12.0))
+        p.drawLine(QPointF(10.8, 17.2), QPointF(5.5, 12.0))
+
+    elif name in ("star", "star_filled"):
+        pts = []
+        for i in range(10):
+            r = 8.4 if i % 2 == 0 else 3.7
+            a = -math.pi / 2 + i * math.pi / 5
+            pts.append(QPointF(12 + r * math.cos(a), 12.3 + r * math.sin(a)))
+        path = QPainterPath()
+        path.moveTo(pts[0])
+        for pt in pts[1:]:
+            path.lineTo(pt)
+        path.closeSubpath()
+        if name == "star_filled":
+            p.setBrush(color)
+        p.drawPath(path)
+
+    elif name == "fullscreen":
+        for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+            cx, cy = 12 + sx * 7.2, 12 + sy * 7.2
+            p.drawLine(QPointF(cx, cy), QPointF(cx - sx * 4.0, cy))
+            p.drawLine(QPointF(cx, cy), QPointF(cx, cy - sy * 4.0))
+
+    elif name == "prev_vol":
+        p.drawLine(QPointF(6.2, 6.2), QPointF(6.2, 17.8))
+        tri = QPainterPath()
+        tri.moveTo(17.8, 6.6)
+        tri.lineTo(10.0, 12.0)
+        tri.lineTo(17.8, 17.4)
+        tri.closeSubpath()
+        p.drawPath(tri)
+
+    elif name == "next_vol":
+        p.drawLine(QPointF(17.8, 6.2), QPointF(17.8, 17.8))
+        tri = QPainterPath()
+        tri.moveTo(6.2, 6.6)
+        tri.lineTo(14.0, 12.0)
+        tri.lineTo(6.2, 17.4)
+        tri.closeSubpath()
+        p.drawPath(tri)
+
+    elif name == "sparkle":
+        path = QPainterPath()
+        path.moveTo(12, 3.8)
+        path.quadTo(12.6, 11.4, 20.2, 12)
+        path.quadTo(12.6, 12.6, 12, 20.2)
+        path.quadTo(11.4, 12.6, 3.8, 12)
+        path.quadTo(11.4, 11.4, 12, 3.8)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "play":
+        tri = QPainterPath()
+        tri.moveTo(7.5, 5.5)
+        tri.lineTo(18.5, 12.0)
+        tri.lineTo(7.5, 18.5)
+        tri.closeSubpath()
+        p.drawPath(tri)
+
+    elif name == "pause":
+        p.drawRoundedRect(QRectF(6.4, 5.5, 3.6, 13.0), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(14.0, 5.5, 3.6, 13.0), 1.0, 1.0)
+
+    elif name == "tag":
+        path = QPainterPath()
+        path.moveTo(4.2, 4.2)
+        path.lineTo(11.6, 4.2)
+        path.lineTo(19.8, 12.4)
+        path.quadTo(20.6, 13.2, 19.8, 14.0)
+        path.lineTo(14.0, 19.8)
+        path.quadTo(13.2, 20.6, 12.4, 19.8)
+        path.lineTo(4.2, 11.6)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(8.4, 8.4), 1.3, 1.3)
+
+    elif name == "playlist":
+        p.drawLine(QPointF(4.2, 6.5), QPointF(19.0, 6.5))
+        p.drawLine(QPointF(4.2, 11.5), QPointF(14.5, 11.5))
+        p.drawLine(QPointF(4.2, 16.5), QPointF(11.5, 16.5))
+        tri = QPainterPath()
+        tri.moveTo(15.2, 13.2)
+        tri.lineTo(20.4, 16.2)
+        tri.lineTo(15.2, 19.2)
+        tri.closeSubpath()
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(tri)
+
+    elif name == "plus":
+        p.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))
+        p.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0))
+
+    elif name == "arrow_up":
+        p.drawLine(QPointF(12.0, 18.5), QPointF(12.0, 5.5))
+        p.drawLine(QPointF(6.8, 10.7), QPointF(12.0, 5.5))
+        p.drawLine(QPointF(17.2, 10.7), QPointF(12.0, 5.5))
+
+    elif name == "arrow_down":
+        p.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))
+        p.drawLine(QPointF(6.8, 13.3), QPointF(12.0, 18.5))
+        p.drawLine(QPointF(17.2, 13.3), QPointF(12.0, 18.5))
+
+    elif name == "trash":
+        p.drawLine(QPointF(4.8, 6.8), QPointF(19.2, 6.8))
+        p.drawLine(QPointF(9.2, 4.4), QPointF(14.8, 4.4))
+        p.drawRoundedRect(QRectF(6.5, 6.8, 11.0, 12.8), 1.8, 1.8)
+        p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 16.2))
+        p.drawLine(QPointF(14.0, 10.2), QPointF(14.0, 16.2))
+
+
+def _render_pm(name: str, color: str, size: int) -> QPixmap:
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = size / 24.0
+    p.scale(scale, scale)
+    _draw_glyph(p, name, QColor(color))
+    p.end()
+    return pm
+
+
+def icon(name: str, color: str = "#c8ced8", active_color: str | None = "#e8a33d", size: int = 16) -> QIcon:
+    key = (name, color, active_color, size)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ic = QIcon()
+    normal = _render_pm(name, color, size)
+    ic.addPixmap(normal, QIcon.Mode.Normal, QIcon.State.Off)
+    ic.addPixmap(_render_pm(name, "#5a6270", size), QIcon.Mode.Disabled, QIcon.State.Off)
+    if active_color:
+        active = _render_pm(name, active_color, size)
+        ic.addPixmap(active, QIcon.Mode.Normal, QIcon.State.On)
+        ic.addPixmap(active, QIcon.Mode.Selected, QIcon.State.Off)
+        ic.addPixmap(active, QIcon.Mode.Selected, QIcon.State.On)
+    _ICON_CACHE[key] = ic
+    return ic
+
+
+# ── 사이드바 델리게이트 (좌측 이름 + 우측 카운트 정렬) ───────
+class SidebarDelegate(QStyledItemDelegate):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._c_sel_bg = QColor("#252a35")
+        self._c_hover_bg = QColor("#20242e")
+        self._c_accent = QColor("#e8a33d")
+        self._c_text = QColor("#dde1e8")
+        self._c_muted = QColor("#78808f")
+        self._c_header = QColor("#6b7382")
+        self._c_divider = QColor("#262b36")
+        self._c_pill_bg = QColor(255, 255, 255, 14)
+        self._c_pill_sel = QColor(232, 163, 61, 34)
+
+    def sizeHint(self, option, index):
+        if index.data(HEADER_ROLE):
+            return QSize(0, 32)
+        return QSize(0, 32)
+
+    def paint(self, p: QPainter, option, index):
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect
+
+        if index.data(HEADER_ROLE):
+            p.setPen(QPen(self._c_divider, 1))
+            p.drawLine(rect.left() + 12, rect.top() + 6, rect.right() - 12, rect.top() + 6)
+            f = QFont(option.font)
+            f.setPixelSize(11)
+            f.setWeight(QFont.Weight.DemiBold)
+            p.setFont(f)
+            p.setPen(self._c_header)
+            p.drawText(rect.adjusted(14, 10, -12, 0),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       str(index.data(Qt.ItemDataRole.DisplayRole) or ""))
+            p.restore()
+            return
+
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        pill = rect.adjusted(6, 2, -6, -2)
+
+        if selected:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._c_sel_bg)
+            p.drawRoundedRect(pill, 7, 7)
+            # 얇은 좌측 강조 바
+            p.setBrush(self._c_accent)
+            p.drawRoundedRect(QRectF(pill.left() + 2, pill.top() + 6, 3, pill.height() - 12), 1.5, 1.5)
+        elif hover:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._c_hover_bg)
+            p.drawRoundedRect(pill, 7, 7)
+
+        label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        count = index.data(COUNT_ROLE)
+        count_w = 0
+        if count is not None:
+            cnt_text = str(count)
+            fc = QFont(option.font)
+            fc.setPixelSize(11)
+            if selected:
+                fc.setWeight(QFont.Weight.DemiBold)
+            fmc = QFontMetrics(fc)
+            tw = fmc.horizontalAdvance(cnt_text)
+            bw = max(22, tw + 12)
+            bh = 18
+            bx = pill.right() - bw - 6
+            by = pill.center().y() - bh // 2
+            br = QRect(bx, by, bw, bh)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._c_pill_sel if selected else self._c_pill_bg)
+            p.drawRoundedRect(br, 9, 9)
+            p.setFont(fc)
+            p.setPen(self._c_accent if selected else self._c_muted)
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, cnt_text)
+            count_w = bw + 12
+
+        fg = index.data(Qt.ItemDataRole.ForegroundRole)
+        ft = QFont(option.font)
+        ft.setPixelSize(13)
+        if selected:
+            ft.setWeight(QFont.Weight.DemiBold)
+            p.setPen(QColor("#f5f7fa"))
+        elif isinstance(fg, QColor):
+            p.setPen(fg)
+        else:
+            p.setPen(self._c_text)
+        p.setFont(ft)
+        text_rect = QRect(pill.left() + 12, pill.top(), pill.width() - 18 - count_w, pill.height())
+        elided = QFontMetrics(ft).elidedText(label, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        p.restore()

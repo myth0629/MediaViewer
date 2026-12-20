@@ -112,6 +112,14 @@ def test_sort_key_views():
     videos.sort(key=video_sort_key("views"), reverse=True)
     assert [v["title"] for v in videos] == ["b", "c", "a", "d"]
 
+    by_mtime = [
+        {"title": "old", "mtime": 100.0, "_kt": ("old",)},
+        {"title": "new", "mtime": 300.0, "_kt": ("new",)},
+        {"title": "mid", "mtime": 200.0, "_kt": ("mid",)},
+    ]
+    assert [x["title"] for x in sorted(by_mtime, key=comic_sort_key("mtime"), reverse=True)] == ["new", "mid", "old"]
+    assert [x["title"] for x in sorted(by_mtime, key=video_sort_key("mtime"), reverse=True)] == ["new", "mid", "old"]
+
 
 def test_version_sync():
     import pathlib
@@ -152,3 +160,54 @@ def test_updater_version_and_release():
     assert rel.installer_size == 200
     assert rel.zip_url == "https://example/z.zip"
     assert rel.published_at == "2026-12-21"
+
+
+def test_db_tags_and_playlists(tmp_path):
+    from mangaviewer.db import Database
+
+    db = Database(str(tmp_path / "tp.db"))
+    try:
+        for name in ("a", "b", "c"):
+            db.upsert(f"/{name}.cbz", "/", name, "", "zip", 10, 1.0)
+            db.upsert_video(f"/{name}.mp4", "/", name, "", 1000, 1.0)
+        db.commit()
+        c_ids = [db.get_by_path(f"/{n}.cbz")["id"] for n in ("a", "b", "c")]
+        v_ids = [db.get_video_by_path(f"/{n}.mp4")["id"] for n in ("a", "b", "c")]
+
+        # 태그 추가/중복/제거/고아 정리
+        db.set_item_tags("comic", c_ids[:2], ["#액션", "컬러", "액션"])
+        db.set_item_tags("video", v_ids[:1], ["4K", "액션"])
+        assert db.tags_map("comic")[c_ids[0]] == ["액션", "컬러"]
+        assert db.tags_map("video")[v_ids[0]] == ["4K", "액션"]
+        assert db.all_tags("comic") == ["액션", "컬러"]
+        assert db.all_tags("video") == ["4K", "액션"]
+
+        db.set_item_tags("comic", c_ids[:2], remove=["컬러"])
+        assert "컬러" not in db.all_tags()
+        assert db.tags_map("comic")[c_ids[0]] == ["액션"]
+
+        # 플레이리스트 생성/추가/순서 이동/제거/삭제
+        pid = db.create_playlist("comic", "정주행")
+        assert db.add_to_playlist(pid, [c_ids[0], c_ids[1], c_ids[2], c_ids[0]]) == 3
+        assert db.playlists("comic")[0]["item_ids"] == c_ids
+
+        moved = db.move_playlist_items(pid, [c_ids[2]], -1)
+        assert moved == [c_ids[0], c_ids[2], c_ids[1]]
+        moved = db.move_playlist_items(pid, [c_ids[0]], +1)
+        assert moved == [c_ids[2], c_ids[0], c_ids[1]]
+
+        db.rename_playlist(pid, "최애 모음")
+        assert db.playlists("comic")[0]["name"] == "최애 모음"
+
+        db.remove_from_playlist(pid, [c_ids[0]])
+        assert db.playlists("comic")[0]["item_ids"] == [c_ids[2], c_ids[1]]
+
+        # 항목 삭제 시 태그·플레이리스트 참조도 정리
+        db.delete_paths(["/c.cbz"])
+        db.commit()
+        assert db.playlists("comic")[0]["item_ids"] == [c_ids[1]]
+
+        db.delete_playlist(pid)
+        assert db.playlists("comic") == []
+    finally:
+        db.close()

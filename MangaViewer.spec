@@ -3,10 +3,11 @@
 # VSR 을 쓰려면 README 의 '소스로 실행' 방법을 사용.
 a = Analysis(
     ["main.py"],
+    datas=[("mangaviewer/assets", "mangaviewer/assets")],
     excludes=["torch", "nvvfx", "tkinter", "matplotlib", "scipy", "pytest"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MangaViewer",
-          console=False, upx=False)
+          icon="mangaviewer/assets/icon.ico", console=False, upx=False)
 coll = COLLECT(exe, a.binaries, a.datas, upx=False, name="MangaViewer")

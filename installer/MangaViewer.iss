@@ -4,7 +4,7 @@
 ;   iscc /DAppVersion=0.1.0 installer\MangaViewer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 
 #define MyAppName "MediaViewer"
@@ -30,6 +30,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..
 OutputBaseFilename=MangaViewer-Setup-v{#AppVersion}
+SetupIconFile=..\mangaviewer\assets\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
