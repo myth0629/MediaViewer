@@ -183,10 +183,5 @@ installer/
   MangaViewer.iss       Windows 설치 파일(Inno Setup 6) 스크립트
 ```
 
-## 다음에 붙이기 좋은 것
-- 만화 번역기 연동: 리더에서 지금 보이는 쪽을 번역 결과로 바꿔 보여 주기
-- rar/cbr 지원 (`rarfile` + UnRAR)
-- PyInstaller로 exe 빌드: VSR을 쓰면 torch 때문에 용량이 2GB를 넘으니 Lanczos 버전과 따로 빌드 권장
-
 ## 라이선스
 MIT. 자세한 내용은 [LICENSE](LICENSE)를 보세요.
