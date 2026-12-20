@@ -1,0 +1,4 @@
+# RTX Video Super Resolution (Windows + RTX GPU)
+# 먼저 CUDA 빌드 PyTorch 설치:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+nvidia-vfx>=0.2

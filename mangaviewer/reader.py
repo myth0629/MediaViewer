@@ -1,0 +1,966 @@
+"""리더 화면: 단면 / 양면 / 웹툰(세로 스크롤), 오른쪽→왼쪽 넘김, 맞춤·확대, 업스케일 렌더링."""
+from __future__ import annotations
+
+import bisect
+import time
+from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
+                            QSizeF, Qt, QTimer, Signal)
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QPainter, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
+                               QInputDialog, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider, QToolButton,
+                               QVBoxLayout, QWidget)
+
+from . import theme
+from .cache import ByteLRU
+from .db import Database
+from .pageworker import PageWorker
+
+DEFAULT_SIZE = (1000, 1414)
+READER_BG = QColor("#0d0e10")
+
+
+class PageCanvas(QWidget):
+    def __init__(self, reader: "ReaderWidget"):
+        super().__init__()
+        self.r = reader
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._press: QPoint | None = None
+        self._press_scroll = (0, 0)
+        self._dragged = False
+        self._click_timer = QTimer(self, singleShot=True)
+        self._click_timer.timeout.connect(self.r.toggle_bars)
+
+    def paintEvent(self, ev):
+        r = self.r
+        p = QPainter(self)
+        p.fillRect(ev.rect(), READER_BG)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        dpr = self.devicePixelRatioF()
+        exposed = QRectF(ev.rect())
+        for idx, rect in r.visible_rects(exposed):
+            tw, th = round(rect.width() * dpr), round(rect.height() * dpr)
+            hit = r.rendered.peek((idx, tw, th))
+            if hit:
+                pm = hit[0]
+                p.drawPixmap(rect, pm, QRectF(0, 0, pm.width(), pm.height()))
+                continue
+            pm = r.decoded.peek(idx)
+            if pm:
+                p.drawPixmap(rect, pm, QRectF(0, 0, pm.width(), pm.height()))
+            else:
+                p.fillRect(rect, QColor("#1a1c20"))
+                p.setPen(theme.SUBTEXT)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{idx + 1}쪽 불러오는 중…")
+
+    # ── 마우스: 드래그로 이동, 좌/우 클릭으로 넘김, 가운데 클릭으로 메뉴 ──
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press = e.globalPosition().toPoint()
+            sa = self.r.scroll
+            self._press_scroll = (sa.horizontalScrollBar().value(), sa.verticalScrollBar().value())
+            self._dragged = False
+        elif e.button() == Qt.MouseButton.MiddleButton:
+            self.r.toggle_bars()
+        elif e.button() == Qt.MouseButton.BackButton:
+            self.r.close_reader()
+
+    def mouseMoveEvent(self, e):
+        if self._press is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            d = e.globalPosition().toPoint() - self._press
+            if self._dragged or d.manhattanLength() > 6:
+                self._dragged = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                sa = self.r.scroll
+                sa.horizontalScrollBar().setValue(self._press_scroll[0] - d.x())
+                sa.verticalScrollBar().setValue(self._press_scroll[1] - d.y())
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton or self._press is None:
+            return
+        self._press = None
+        self.unsetCursor()
+        if self._dragged:
+            return
+        vp = self.r.scroll.viewport()
+        x = vp.mapFromGlobal(e.globalPosition().toPoint()).x() / max(1, vp.width())
+        if x < 0.3:
+            self.r.turn_side("left")
+        elif x > 0.7:
+            self.r.turn_side("right")
+        else:
+            self._click_timer.start(QApplication.doubleClickInterval())
+
+    def mouseDoubleClickEvent(self, e):
+        vp = self.r.scroll.viewport()
+        x = vp.mapFromGlobal(e.globalPosition().toPoint()).x() / max(1, vp.width())
+        if 0.3 <= x <= 0.7:
+            self._click_timer.stop()
+            self.r.fullscreen_requested.emit()
+        else:
+            self.mousePressEvent(e)  # 빠른 연타는 넘김으로 처리
+
+    def wheelEvent(self, e):
+        if not self.r.handle_wheel(e):
+            e.ignore()
+
+
+class ReaderWidget(QWidget):
+    closed = Signal()
+    progress_saved = Signal(int, int)       # comic_id, page
+    favorite_changed = Signal(int, bool)
+    fullscreen_requested = Signal()
+
+    def __init__(self, db: Database, settings, worker: PageWorker, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.s = settings
+        self.worker = worker
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self.comic: dict | None = None
+        self.token = -1
+        self.sizes: list[tuple[int, int]] = []
+        self.spreads: list[list[int]] = []
+        self.spread_of: list[int] = []
+        self.cur_spread = 0
+        self.page = 0
+        self.zoom = 1.0
+        # 개수가 아니라 실제 바이트로 제한 (큰 원본/4K 화면에서도 메모리 상한 고정)
+        self.decoded = ByteLRU(192 * 1024 * 1024)
+        self.rendered = ByteLRU(256 * 1024 * 1024)
+        self._default_size = DEFAULT_SIZE
+        self.rects: list[tuple[int, QRectF]] = []
+        self.tops: list[float] = []          # 웹툰 모드 페이지 시작 y
+        self._pending_volume: tuple[int, float] | None = None
+        self._last_flip = 0.0
+        self._fullscreen = False
+        self.upscale_status = ""
+
+        # 상단 바
+        self.top = QFrame()
+        self.top.setStyleSheet("QFrame { background: #1b1d22; } QLabel { color: #e6e6e6; }")
+        tl = QHBoxLayout(self.top)
+        tl.setContentsMargins(8, 4, 8, 4)
+        back = self._btn("← 서재", self.close_reader, "서재로 돌아가기 (Esc)")
+        tl.addWidget(back)
+        self.title = QLabel()
+        f = self.title.font(); f.setPixelSize(14); f.setBold(True); self.title.setFont(f)
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        tl.addWidget(self.title, 1)
+
+        self.mode_group = QButtonGroup(self)
+        for key, label, tip in (("single", "단면", "한 쪽씩 (1)"), ("double", "양면", "두 쪽 펼침 (2)"),
+                                ("webtoon", "웹툰", "세로 스크롤 (3)")):
+            b = self._btn(label, None, tip, checkable=True)
+            b.setProperty("mode", key)
+            self.mode_group.addButton(b)
+            tl.addWidget(b)
+        self.mode_group.buttonClicked.connect(lambda b: self.set_mode(b.property("mode")))
+
+        self.dir_btn = self._btn("", self.toggle_direction, "넘김 방향 전환 (D)")
+        tl.addWidget(self.dir_btn)
+        self.fit_combo = QComboBox()
+        self.fit_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for key, label in (("page", "화면 맞춤"), ("width", "폭 맞춤"), ("original", "원본 크기")):
+            self.fit_combo.addItem(label, key)
+        self.fit_combo.setToolTip("맞춤 방식 (F 키로 순환)")
+        self.fit_combo.currentIndexChanged.connect(lambda i: self.set_fit(self.fit_combo.itemData(i)))
+        tl.addWidget(self.fit_combo)
+        self.up_btn = self._btn("AI 업스케일", self.toggle_upscale, "업스케일 켜기/끄기 (U)", checkable=True)
+        tl.addWidget(self.up_btn)
+        self.slide_btn = self._btn("", self.toggle_slideshow, "자동 넘김 켜기/끄기 (P)  ·  간격 조절: , .")
+        self.slide_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.slide_menu = QMenu(self)
+        self.slide_menu.aboutToShow.connect(self._fill_slide_menu)
+        self.slide_btn.setMenu(self.slide_menu)
+        tl.addWidget(self.slide_btn)
+        self.fav_btn = self._btn("☆", self.toggle_favorite, "즐겨찾기 (S)")
+        tl.addWidget(self.fav_btn)
+        tl.addWidget(self._btn("⛶", self.fullscreen_requested.emit, "전체 화면 (Enter / 가운데 더블클릭)"))
+
+        # 페이지 영역
+        self.canvas = PageCanvas(self)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet("QScrollArea { background: #0d0e10; }")
+        self.scroll.verticalScrollBar().setSingleStep(40)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+        self.scroll.horizontalScrollBar().valueChanged.connect(lambda _: self.schedule())
+        self.scroll.viewport().installEventFilter(self)
+        self._anim = QPropertyAnimation(self.scroll.verticalScrollBar(), b"value", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        # 하단 바
+        self.bottom = QFrame()
+        self.bottom.setStyleSheet("QFrame { background: #1b1d22; } QLabel { color: #9aa0a8; }")
+        bl = QHBoxLayout(self.bottom)
+        bl.setContentsMargins(12, 6, 12, 6)
+        self.prev_vol = self._btn("⏮", lambda: self.open_volume(-1), "이전 권 ([)")
+        self.next_vol = self._btn("⏭", lambda: self.open_volume(+1), "다음 권 (])")
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.slider.setTracking(False)
+        self.slider.valueChanged.connect(lambda v: self.goto_page(v - 1))
+        self.slider.sliderMoved.connect(lambda v: self.page_label.setText(f"{v} / {len(self.sizes)}"))
+        self.page_label = QLabel()
+        self.page_label.setMinimumWidth(90)
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.page_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.page_label.setToolTip("클릭해서 쪽 이동 (G)")
+        self.page_label.mousePressEvent = lambda e: self.ask_goto()
+        self.method_label = QLabel()
+        self.method_label.setMinimumWidth(150)
+        bl.addWidget(self.prev_vol)
+        bl.addWidget(self.slider, 1)
+        bl.addWidget(self.next_vol)
+        bl.addWidget(self.page_label)
+        bl.addWidget(self.method_label)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.top)
+        lay.addWidget(self.scroll, 1)
+        lay.addWidget(self.bottom)
+
+        self.toast = QLabel(self, objectName="toast")
+        self.toast.hide()
+        self._toast_timer = QTimer(self, singleShot=True)
+        self._toast_timer.timeout.connect(self.toast.hide)
+
+        self._sched_timer = QTimer(self, singleShot=True)
+        self._sched_timer.setInterval(40)
+        self._sched_timer.timeout.connect(self._schedule_now)
+        self._slide_timer = QTimer(self)
+        self._slide_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._slide_timer.timeout.connect(self._slide_tick)
+        self._slide_ticking = False
+        self._save_timer = QTimer(self, singleShot=True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self.save_progress)
+
+        worker.opened.connect(self._on_opened)
+        worker.failed.connect(self._on_failed)
+        worker.sizes_ready.connect(self._on_sizes)
+        worker.decoded.connect(self._on_decoded)
+        worker.rendered.connect(self._on_rendered)
+
+        self._sync_controls()
+
+    def _btn(self, text, slot, tip="", checkable=False):
+        b = QToolButton(text=text)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setCheckable(checkable)
+        b.setToolTip(tip)
+        b.setAutoRaise(True)
+        if slot:
+            b.clicked.connect(slot)
+        return b
+
+    # ── 열기 / 닫기 ────────────────────────────────────
+    def open_comic(self, comic: dict, from_start=False, start: int | None = None):
+        self.save_progress()
+        self.comic = dict(comic)
+        n = comic["page_count"]
+        if start is None:
+            done = comic.get("last_read") and comic["last_page"] >= n - 1
+            start = 0 if (from_start or done) else comic["last_page"]
+        start = max(0, min(start, n - 1))
+        self.sizes = [(0, 0)] * n
+        self._default_size = DEFAULT_SIZE
+        self.decoded.clear()
+        self.rendered.clear()
+        self.page = start
+        self.zoom = 1.0
+        self._pending_volume = None
+        self.token = self.worker.open(comic["path"], start)
+        self.title.setText(comic["title"] + (f"   ·   {comic['series']}" if comic["series"] else ""))
+        self._rebuild_spreads()
+        self.cur_spread = self.spread_of[self.page] if self.spread_of else 0
+        self.relayout(scroll_to="page")
+        self._sync_controls()
+        self.setFocus()
+
+    def close_reader(self):
+        self.save_progress()
+        self.release()
+        self.closed.emit()
+
+    def release(self):
+        """리더를 닫으면 페이지 캐시, 작업자의 원본 캐시·zip 핸들까지 모두 놓는다."""
+        self._sched_timer.stop()
+        self.stop_slideshow(quiet=True)
+        self.token = -1
+        self.worker.close()
+        self.decoded.clear()
+        self.rendered.clear()
+        self.rects = []
+        self.tops = []
+        self.canvas.setFixedSize(1, 1)
+
+    def save_progress(self):
+        self._save_timer.stop()
+        if self.comic and self.sizes:
+            self.db.set_progress(self.comic["id"], self.page)
+            self.comic["last_page"] = self.page
+            self.comic["last_read"] = time.time()
+            self.progress_saved.emit(self.comic["id"], self.page)
+
+    # ── 작업자 결과 ────────────────────────────────────
+    def _on_opened(self, token, n):
+        if token != self.token:
+            return
+        if n != len(self.sizes):   # 스캔 이후 파일이 바뀐 경우
+            self.sizes = [(0, 0)] * n
+            self.page = min(self.page, max(0, n - 1))
+            self._rebuild_spreads()
+            self.relayout(scroll_to="page")
+            self._sync_controls()
+
+    def _on_failed(self, token, msg):
+        if token == self.token:
+            self.show_toast(f"열 수 없습니다: {msg}", 5000)
+
+    def _on_sizes(self, token, sizes):
+        if token != self.token:
+            return
+        self.sizes = [tuple(s) for s in sizes]
+        self._update_default_size()
+        self._rebuild_spreads()
+        self.relayout(scroll_to="anchor")
+
+    def _on_decoded(self, token, idx, img):
+        if token != self.token:
+            return
+        self.decoded.put(idx, QPixmap.fromImage(img))
+        if idx < len(self.sizes) and self.sizes[idx][0] == 0:
+            self.sizes[idx] = (img.width(), img.height())
+            self._update_default_size()
+            if self.s.page_mode != "single":
+                self._rebuild_spreads()
+            self.relayout(scroll_to="anchor")
+        else:
+            self.canvas.update()
+            self.schedule()
+
+    def _on_rendered(self, token, idx, w, h, img, method):
+        if token != self.token:
+            return
+        pm = QPixmap.fromImage(img)
+        self.rendered.put((idx, w, h), (pm, method), size_of=pm)
+        self.canvas.update()
+        self._update_method_label()
+        self.schedule()
+
+    # ── 펼침면 구성과 배치 ──────────────────────────────
+    def _size(self, i) -> tuple[int, int]:
+        s = self.sizes[i] if i < len(self.sizes) else (0, 0)
+        if s[0] > 0:
+            return s
+        pm = self.decoded.peek(i)
+        if pm:
+            return pm.width(), pm.height()
+        return self._default_size
+
+    def _update_default_size(self):
+        known = sorted((x for x in self.sizes if x[0] > 0), key=lambda x: x[1] / x[0])
+        self._default_size = known[len(known) // 2] if known else DEFAULT_SIZE
+
+    def _wide(self, i) -> bool:
+        w, h = self._size(i)
+        return w > h * 1.05
+
+    def _rebuild_spreads(self):
+        n = len(self.sizes)
+        if self.s.page_mode != "double":
+            self.spreads = [[i] for i in range(n)]
+        else:
+            sp, i = [], 0
+            if self.s.cover_alone and n:
+                sp.append([0]); i = 1
+            while i < n:
+                if self._wide(i) or i + 1 >= n or self._wide(i + 1):
+                    sp.append([i]); i += 1
+                else:
+                    sp.append([i, i + 1]); i += 2
+            self.spreads = sp
+        self.spread_of = [0] * n
+        for si, pages in enumerate(self.spreads):
+            for p in pages:
+                self.spread_of[p] = si
+        if n:
+            self.cur_spread = self.spread_of[min(self.page, n - 1)]
+
+    def _viewport(self):
+        vp = self.scroll.viewport()
+        return vp.width(), vp.height()
+
+    def layout_spread(self, si: int) -> tuple[list[tuple[int, QRectF]], QSizeF]:
+        vw, vh = self._viewport()
+        pages = self.spreads[si]
+        aspects = [self._size(i)[0] / self._size(i)[1] for i in pages]
+        A = sum(aspects)
+        fit = self.s.fit_mode
+        if fit == "page":
+            H = min(vh, vw / A)
+        elif fit == "width":
+            H = vw / A
+        else:
+            H = max(self._size(i)[1] for i in pages) / self.canvas.devicePixelRatioF()
+        H *= self.zoom
+        W = A * H
+        cw, ch = max(vw, W), max(vh, H)
+        x, y = (cw - W) / 2, (ch - H) / 2
+        order = list(zip(pages, aspects))
+        if self.s.direction == "rtl":
+            order.reverse()
+        rects = []
+        for i, a in order:
+            w = a * H
+            rects.append((i, QRectF(x, y, w, H)))
+            x += w
+        return rects, QSizeF(cw, ch)
+
+    def _layout_webtoon(self):
+        vw, vh = self._viewport()
+        W = min(vw, self.s.webtoon_width) * self.zoom
+        cw = max(vw, W)
+        x = (cw - W) / 2
+        y = 0.0
+        rects, tops = [], []
+        for i in range(len(self.sizes)):
+            w, h = self._size(i)
+            ph = W * h / w
+            tops.append(y)
+            rects.append((i, QRectF(x, y, W, ph)))
+            y += ph
+        return rects, tops, QSizeF(cw, max(vh, y))
+
+    def relayout(self, scroll_to="anchor"):
+        """scroll_to: 'page' 현재 쪽 맨 위로, 'anchor' 보던 위치 유지, 'end' 끝으로"""
+        if not self.sizes:
+            self.rects = []
+            self.canvas.setFixedSize(*self._viewport())
+            self.canvas.update()
+            return
+        vbar, hbar = self.scroll.verticalScrollBar(), self.scroll.horizontalScrollBar()
+        if self.s.page_mode == "webtoon":
+            frac = 0.0
+            if scroll_to == "anchor" and self.tops and self.page < len(self.rects):
+                r = self.rects[self.page][1]
+                frac = (vbar.value() - r.top()) / max(1.0, r.height())
+            self.rects, self.tops, size = self._layout_webtoon()
+            self.canvas.setFixedSize(int(size.width()), int(size.height()))
+            r = self.rects[self.page][1]
+            vbar.setValue(int(r.top() + frac * r.height()))
+            hbar.setValue((hbar.maximum()) // 2)
+        else:
+            cx = (hbar.value() + self._viewport()[0] / 2) / max(1, self.canvas.width())
+            cy = vbar.value() / max(1, self.canvas.height())
+            self.rects, size = self.layout_spread(self.cur_spread)
+            self.canvas.setFixedSize(int(size.width()), int(size.height()))
+            if scroll_to == "anchor":
+                hbar.setValue(int(cx * self.canvas.width() - self._viewport()[0] / 2))
+                vbar.setValue(int(cy * self.canvas.height()))
+            else:
+                # 오른쪽부터 읽는 만화는 확대 시 오른쪽 위에서 시작
+                hbar.setValue(hbar.maximum() if self.s.direction == "rtl" else 0)
+                vbar.setValue(vbar.maximum() if scroll_to == "end" else 0)
+        self.canvas.update()
+        self.schedule()
+
+    def visible_rects(self, area: QRectF):
+        if self.s.page_mode == "webtoon" and self.tops:
+            start = max(0, bisect.bisect_right(self.tops, area.top()) - 1)
+            out = []
+            for i in range(start, len(self.rects)):
+                idx, r = self.rects[i]
+                if r.top() > area.bottom():
+                    break
+                if r.intersects(area):
+                    out.append((idx, r))
+            return out
+        return [(i, r) for i, r in self.rects if r.intersects(area)]
+
+    # ── 렌더 예약 (보이는 쪽 우선, 다음 쪽 미리 읽기) ───────────
+    def schedule(self):
+        self._sched_timer.start()
+
+    def _schedule_now(self):
+        if not self.comic or not self.sizes:
+            return
+        dpr = self.canvas.devicePixelRatioF()
+        vw, vh = self._viewport()
+        sx, sy = self.scroll.horizontalScrollBar().value(), self.scroll.verticalScrollBar().value()
+        visible = QRectF(sx, sy, vw, vh)
+        wanted: list[tuple[int, QRectF]] = list(self.visible_rects(visible))
+        if self.s.page_mode == "webtoon":
+            wanted += self.visible_rects(QRectF(sx, sy + vh, vw, vh * 2))
+            wanted += self.visible_rects(QRectF(sx, max(0, sy - vh), vw, vh))
+        else:
+            for d in list(range(1, self.s.prefetch + 1)) + [-1]:
+                si = self.cur_spread + d
+                if 0 <= si < len(self.spreads):
+                    wanted += self.layout_spread(si)[0]
+        jobs, seen = [], set()
+        allow = self.s.upscale_enabled
+        # 1단계: 아직 원본도 없는 쪽은 디코딩 먼저 (빠르게 무언가 보이도록)
+        for idx, r in wanted:
+            if idx not in self.decoded and ("d", idx) not in seen:
+                seen.add(("d", idx))
+                jobs.append(("decode", idx))
+        # 2단계: 표시 크기에 맞춘 고품질 렌더 / 업스케일
+        for idx, r in wanted:
+            tw, th = round(r.width() * dpr), round(r.height() * dpr)
+            key = (idx, tw, th)
+            if key in self.rendered or key in seen or tw < 8 or th < 8:
+                continue
+            sw = self._size(idx)[0]
+            if self.sizes[idx][0] > 0 and abs(tw / sw - 1) <= 0.02:
+                continue   # 원본 크기 그대로 그리면 됨
+            seen.add(key)
+            jobs.append(("render", idx, tw, th, allow))
+        # 첫 화면의 디코딩 → 렌더 → 미리 읽기 순서가 되도록 정렬
+        vis_ids = {i for i, _ in self.visible_rects(visible)}
+        jobs.sort(key=lambda j: (0 if j[1] in vis_ids else 1, 0 if j[0] == "decode" else 1))
+        self.worker.set_jobs(self.token, jobs)
+        self._update_method_label()
+
+    def _update_method_label(self):
+        if not self.rects:
+            self.method_label.setText("")
+            return
+        dpr = self.canvas.devicePixelRatioF()
+        idx, r = next(((i, r) for i, r in self.rects if i == self.page), self.rects[0])
+        tw, th = round(r.width() * dpr), round(r.height() * dpr)
+        hit = self.rendered.get((idx, tw, th))
+        sw = self._size(idx)[0]
+        scale = tw / sw if sw else 1
+        if hit:
+            text = f"{hit[1]}  ×{scale:.2f}"
+        elif abs(scale - 1) <= 0.02:
+            text = "원본  ×1.00"
+        else:
+            text = f"처리 중…  ×{scale:.2f}"
+        self.method_label.setText(text)
+        self.method_label.setToolTip(self.upscale_status)
+
+    # ── 이동 ────────────────────────────────────────
+    def _set_page(self, page: int):
+        page = max(0, min(page, len(self.sizes) - 1))
+        changed = page != self.page
+        self.page = page
+        self.slider.blockSignals(True)
+        self.slider.setValue(page + 1)
+        self.slider.blockSignals(False)
+        pages = self.spreads[self.cur_spread] if self.s.page_mode == "double" and self.spreads else [page]
+        label = "-".join(str(p + 1) for p in sorted(pages)) if self.s.page_mode == "double" else str(page + 1)
+        self.page_label.setText(f"{label} / {len(self.sizes)}")
+        if changed:
+            self._save_timer.start()
+            if self._slide_timer.isActive() and not self._slide_ticking:
+                self._slide_timer.start()   # 직접 넘겼으면 그 쪽에서 다시 n초
+
+    def go_spread(self, si: int, from_end=False):
+        if not self.spreads:
+            return
+        si = max(0, min(si, len(self.spreads) - 1))
+        self.cur_spread = si
+        self._set_page(self.spreads[si][0])
+        self.relayout(scroll_to="end" if from_end else "page")
+
+    def goto_page(self, page: int):
+        if not self.sizes:
+            return
+        page = max(0, min(page, len(self.sizes) - 1))
+        if self.s.page_mode == "webtoon":
+            self._set_page(page)
+            self.scroll.verticalScrollBar().setValue(int(self.rects[page][1].top()))
+        else:
+            self.go_spread(self.spread_of[page])
+            self._set_page(page)
+
+    def next_page(self):
+        self._pending_volume = self._pending_volume if self._at_end() else None
+        if self.s.page_mode == "webtoon":
+            if self._at_end():
+                self._volume_edge(+1)
+            else:
+                self._smooth_scroll(int(self._viewport()[1] * 0.9))
+        elif self.cur_spread < len(self.spreads) - 1:
+            self.go_spread(self.cur_spread + 1)
+        else:
+            self._volume_edge(+1)
+
+    def prev_page(self):
+        if self.s.page_mode == "webtoon":
+            if self.scroll.verticalScrollBar().value() <= 0:
+                self._volume_edge(-1)
+            else:
+                self._smooth_scroll(-int(self._viewport()[1] * 0.9))
+        elif self.cur_spread > 0:
+            self.go_spread(self.cur_spread - 1)
+        else:
+            self._volume_edge(-1)
+
+    def _at_end(self):
+        if self.s.page_mode == "webtoon":
+            vb = self.scroll.verticalScrollBar()
+            return vb.value() >= vb.maximum()
+        return self.cur_spread >= len(self.spreads) - 1
+
+    def turn_side(self, side: str):
+        """화면 왼쪽/오른쪽을 눌렀을 때. 오른쪽→왼쪽 만화는 왼쪽이 '다음'."""
+        if self.s.page_mode == "webtoon":
+            (self.next_page if side == "right" else self.prev_page)()
+            return
+        forward = (side == "left") if self.s.direction == "rtl" else (side == "right")
+        (self.next_page if forward else self.prev_page)()
+
+    def _smooth_scroll(self, dy: int):
+        vb = self.scroll.verticalScrollBar()
+        start = self._anim.endValue() if self._anim.state() == QPropertyAnimation.State.Running else vb.value()
+        self._anim.stop()
+        self._anim.setStartValue(vb.value())
+        self._anim.setEndValue(max(0, min(vb.maximum(), int(start) + dy)))
+        self._anim.start()
+
+    def _on_scrolled(self, _v):
+        if self.s.page_mode == "webtoon" and self.tops:
+            y = self.scroll.verticalScrollBar().value() + self._viewport()[1] * 0.3
+            self._set_page(max(0, bisect.bisect_right(self.tops, y) - 1))
+            if self._at_end():
+                self._set_page(len(self.sizes) - 1)
+        self.schedule()
+
+    # ── 권 이동 ───────────────────────────────────────
+    def _sibling(self, step: int) -> dict | None:
+        if not self.comic:
+            return None
+        sib = self.db.siblings(self.comic)
+        ids = [c["id"] for c in sib]
+        if self.comic["id"] not in ids:
+            return None
+        j = ids.index(self.comic["id"]) + step
+        return sib[j] if 0 <= j < len(sib) else None
+
+    def _volume_edge(self, step: int):
+        sib = self._sibling(step)
+        if sib is None:
+            self.show_toast("마지막 페이지입니다." if step > 0 else "첫 페이지입니다.")
+            return
+        now = time.time()
+        if self._pending_volume and self._pending_volume[0] == sib["id"] and now - self._pending_volume[1] < 4:
+            self._pending_volume = None
+            self.open_volume(step)
+            return
+        self._pending_volume = (sib["id"], now)
+        word = "다음" if step > 0 else "이전"
+        edge = "마지막" if step > 0 else "첫"
+        self.show_toast(f"{edge} 페이지입니다. 한 번 더 넘기면 {word} 권: {sib['title']}", 4000)
+
+    def open_volume(self, step: int):
+        sib = self._sibling(step)
+        if sib is None:
+            self.show_toast("이 폴더에 " + ("다음" if step > 0 else "이전") + " 권이 없습니다.")
+            return
+        self.save_progress()
+        sib = self.db.get(sib["id"]) or sib
+        if step > 0:
+            self.open_comic(sib, from_start=True)
+        else:
+            self.open_comic(sib, start=sib["page_count"] - 1)
+        self.show_toast(sib["title"], 1500)
+
+    # ── 입력 ────────────────────────────────────────
+    def handle_wheel(self, e) -> bool:
+        dy = e.angleDelta().y()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.set_zoom(self.zoom * (1.1 if dy > 0 else 1 / 1.1))
+            return True
+        if self.s.page_mode == "webtoon" or dy == 0:
+            return False   # 기본 스크롤
+        vb = self.scroll.verticalScrollBar()
+        now = time.time()
+        at_edge = vb.maximum() == 0 or (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0)
+        if at_edge:
+            if now - self._last_flip > 0.25:
+                self._last_flip = now
+                (self.next_page if dy < 0 else self.prev_page)()
+            return True
+        self._last_flip = now   # 스크롤하다 끝에 닿은 직후 바로 넘어가지 않도록
+        return False
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        mod = e.modifiers()
+        K = Qt.Key
+        vb = self.scroll.verticalScrollBar()
+        step = int(self._viewport()[1] * 0.85)
+        if k == K.Key_Escape:
+            if self._fullscreen:
+                self.fullscreen_requested.emit()
+            else:
+                self.close_reader()
+        elif k in (K.Key_Right, K.Key_Left):
+            self.turn_side("right" if k == K.Key_Right else "left")
+        elif k in (K.Key_Space, K.Key_PageDown, K.Key_Down):
+            if mod & Qt.KeyboardModifier.ShiftModifier and k == K.Key_Space:
+                self.keyPressEvent_up(vb, step)
+            elif self.s.page_mode != "webtoon" and vb.value() < vb.maximum():
+                self._smooth_scroll(step if k != K.Key_Down else 120)
+            elif self.s.page_mode == "webtoon" and k == K.Key_Down:
+                self._smooth_scroll(160)
+            else:
+                self.next_page()
+        elif k in (K.Key_PageUp, K.Key_Up, K.Key_Backspace):
+            if self.s.page_mode == "webtoon" and k == K.Key_Up:
+                self._smooth_scroll(-160)
+            else:
+                self.keyPressEvent_up(vb, step if k != K.Key_Up else 120)
+        elif k == K.Key_Home:
+            self.goto_page(0)
+        elif k == K.Key_End:
+            self.goto_page(len(self.sizes) - 1)
+        elif k in (K.Key_Return, K.Key_Enter, K.Key_F11):
+            self.fullscreen_requested.emit()
+        elif k == K.Key_1:
+            self.set_mode("single")
+        elif k == K.Key_2:
+            self.set_mode("double")
+        elif k == K.Key_3:
+            self.set_mode("webtoon")
+        elif k == K.Key_D:
+            self.toggle_direction()
+        elif k == K.Key_F:
+            keys = ["page", "width", "original"]
+            self.set_fit(keys[(keys.index(self.s.fit_mode) + 1) % 3])
+        elif k == K.Key_U:
+            self.toggle_upscale()
+        elif k == K.Key_S:
+            self.toggle_favorite()
+        elif k == K.Key_G:
+            self.ask_goto()
+        elif k == K.Key_P:
+            self.toggle_slideshow()
+        elif k in (K.Key_Comma, K.Key_Period):
+            self.set_slide_interval(self.s.slideshow_interval + (1 if k == K.Key_Period else -1))
+        elif k == K.Key_Tab:
+            self.toggle_bars()
+        elif k == K.Key_BracketLeft:
+            self.open_volume(-1)
+        elif k == K.Key_BracketRight:
+            self.open_volume(+1)
+        elif k in (K.Key_Plus, K.Key_Equal):
+            self.set_zoom(self.zoom * 1.15)
+        elif k == K.Key_Minus:
+            self.set_zoom(self.zoom / 1.15)
+        elif k == K.Key_0:
+            self.set_zoom(1.0)
+        else:
+            super().keyPressEvent(e)
+
+    def keyPressEvent_up(self, vb, step):
+        if self.s.page_mode != "webtoon" and vb.value() > 0:
+            self._smooth_scroll(-step)
+        else:
+            self.prev_page()
+
+    def focusNextPrevChild(self, nxt):
+        return False   # Tab 키를 메뉴 토글로 쓰기 위해
+
+    def eventFilter(self, obj, ev):
+        if obj is self.scroll.viewport() and ev.type() == ev.Type.Resize:
+            QTimer.singleShot(0, lambda: self.relayout(scroll_to="anchor"))
+        return super().eventFilter(obj, ev)
+
+    # ── 설정 변경 ────────────────────────────────────
+    def set_mode(self, mode: str):
+        self.s.page_mode = mode
+        page = self.page
+        self.zoom = 1.0
+        self._rebuild_spreads()
+        if self.spread_of:
+            self.cur_spread = self.spread_of[page]
+        self.relayout(scroll_to="page")
+        if mode == "webtoon" and self.rects:
+            self.scroll.verticalScrollBar().setValue(int(self.rects[page][1].top()))
+        self._set_page(page)
+        self._sync_controls()
+
+    def toggle_direction(self):
+        self.s.direction = "ltr" if self.s.direction == "rtl" else "rtl"
+        self.relayout(scroll_to="anchor")
+        self._sync_controls()
+        self.show_toast("왼쪽 → 오른쪽으로 넘김" if self.s.direction == "ltr" else "오른쪽 → 왼쪽으로 넘김 (일본 만화)")
+
+    def set_fit(self, fit: str):
+        if fit == self.s.fit_mode and self.zoom == 1.0:
+            return
+        self.s.fit_mode = fit
+        self.zoom = 1.0
+        self.relayout(scroll_to="page")
+        self._sync_controls()
+
+    def set_zoom(self, z: float):
+        self.zoom = max(0.25, min(6.0, z))
+        self.relayout(scroll_to="anchor")
+        self.show_toast(f"확대 {self.zoom * 100:.0f}%", 800)
+
+    def toggle_upscale(self):
+        self.s.upscale_enabled = not self.s.upscale_enabled
+        self.rendered.clear()
+        self._sync_controls()
+        self.canvas.update()
+        self.schedule()
+        self.show_toast("AI 업스케일 켬" if self.s.upscale_enabled else "AI 업스케일 끔 (일반 보간)")
+
+    def toggle_favorite(self):
+        if not self.comic:
+            return
+        fav = not self.comic["favorite"]
+        self.comic["favorite"] = int(fav)
+        self.db.set_favorite(self.comic["id"], fav)
+        self.favorite_changed.emit(self.comic["id"], fav)
+        self._sync_controls()
+        self.show_toast("★ 즐겨찾기에 추가" if fav else "즐겨찾기에서 제거")
+
+    def ask_goto(self):
+        if not self.sizes:
+            return
+        v, ok = QInputDialog.getInt(self, "쪽 이동", f"이동할 쪽 (1 ~ {len(self.sizes)})",
+                                    self.page + 1, 1, len(self.sizes))
+        if ok:
+            self.goto_page(v - 1)
+        self.setFocus()
+
+    def on_upscaler_status(self, msg: str):
+        self.upscale_status = msg
+        self.rendered.clear()
+        self.canvas.update()
+        self.schedule()
+
+    # ── 슬라이드쇼 (n초마다 자동 넘김) ──────────────────
+    def toggle_slideshow(self):
+        if self._slide_timer.isActive():
+            self.stop_slideshow()
+        else:
+            self.start_slideshow()
+
+    def start_slideshow(self):
+        if not self.comic:
+            return
+        self._slide_timer.start(int(self.s.slideshow_interval * 1000))
+        self._sync_controls()
+        self.show_toast(f"▶ 자동 넘김 시작 · {self.s.slideshow_interval:g}초마다  (P: 멈춤, , . : 간격)")
+
+    def stop_slideshow(self, quiet=False, reason=""):
+        was = self._slide_timer.isActive()
+        self._slide_timer.stop()
+        self._sync_controls()
+        if was and not quiet:
+            self.show_toast(reason or "⏸ 자동 넘김 멈춤")
+
+    def set_slide_interval(self, sec: float):
+        self.s.slideshow_interval = max(1.0, min(120.0, float(sec)))
+        if self._slide_timer.isActive():
+            self._slide_timer.start(int(self.s.slideshow_interval * 1000))
+        self._sync_controls()
+        self.show_toast(f"자동 넘김 간격 {self.s.slideshow_interval:g}초", 1200)
+
+    def _slide_tick(self):
+        self._slide_ticking = True
+        try:
+            if not self._at_end():
+                if self.s.page_mode == "webtoon":
+                    self._smooth_scroll(int(self._viewport()[1] * 0.9))
+                else:
+                    self.go_spread(self.cur_spread + 1)
+            elif self.s.slideshow_next_volume and self._sibling(+1):
+                self.open_volume(+1)
+            else:
+                self.stop_slideshow(reason="마지막 페이지 · 자동 넘김을 멈췄습니다")
+        finally:
+            self._slide_ticking = False
+
+    def _fill_slide_menu(self):
+        m = self.slide_menu
+        m.clear()
+        group = QActionGroup(m)
+        for sec in (2, 3, 5, 8, 10, 15, 20, 30):
+            a = m.addAction(f"{sec}초마다")
+            a.setCheckable(True)
+            a.setChecked(abs(self.s.slideshow_interval - sec) < 1e-6)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, v=sec: self.set_slide_interval(v))
+        m.addAction("직접 입력…", self._ask_slide_interval)
+        m.addSeparator()
+        nv = m.addAction("권이 끝나면 다음 권으로 이어서")
+        nv.setCheckable(True)
+        nv.setChecked(self.s.slideshow_next_volume)
+        nv.toggled.connect(lambda v: setattr(self.s, "slideshow_next_volume", v))
+
+    def _ask_slide_interval(self):
+        v, ok = QInputDialog.getDouble(self, "자동 넘김 간격", "몇 초마다 넘길까요?",
+                                       self.s.slideshow_interval, 1.0, 120.0, 1)
+        if ok:
+            self.set_slide_interval(v)
+        self.setFocus()
+
+    def set_fullscreen(self, fs: bool):
+        self._fullscreen = fs
+        self.top.setVisible(not fs)
+        self.bottom.setVisible(not fs)
+
+    def toggle_bars(self):
+        vis = not self.top.isVisible()
+        self.top.setVisible(vis)
+        self.bottom.setVisible(vis)
+
+    def _sync_controls(self):
+        for b in self.mode_group.buttons():
+            b.setChecked(b.property("mode") == self.s.page_mode)
+        self.dir_btn.setText("← 오른쪽부터" if self.s.direction == "rtl" else "왼쪽부터 →")
+        self.fit_combo.blockSignals(True)
+        self.fit_combo.setCurrentIndex(["page", "width", "original"].index(self.s.fit_mode))
+        self.fit_combo.blockSignals(False)
+        self.fit_combo.setEnabled(self.s.page_mode != "webtoon")
+        self.up_btn.setChecked(self.s.upscale_enabled)
+        running = self._slide_timer.isActive()
+        iv = f"{self.s.slideshow_interval:g}초"
+        self.slide_btn.setText(f"⏸ 자동 {iv}" if running else f"▶ 자동 넘김")
+        self.slide_btn.setStyleSheet(f"color: {theme.ACCENT.name()};" if running else "")
+        fav = bool(self.comic and self.comic["favorite"])
+        self.fav_btn.setText("★" if fav else "☆")
+        self.fav_btn.setStyleSheet(f"color: {theme.ACCENT.name()};" if fav else "")
+        n = len(self.sizes)
+        self.slider.blockSignals(True)
+        self.slider.setRange(1, max(1, n))
+        inverted = self.s.direction == "rtl" and self.s.page_mode != "webtoon"
+        self.slider.setInvertedAppearance(inverted)
+        # 오른쪽부터 읽을 때는 진행 막대도 오른쪽에서 채워지도록 색을 맞바꾼다
+        done, rest = theme.ACCENT.name(), "#3a3f49"
+        if inverted:
+            done, rest = rest, done
+        self.slider.setStyleSheet(
+            f"QSlider::sub-page:horizontal {{ background: {done}; border-radius: 2px; }}"
+            f"QSlider::add-page:horizontal {{ background: {rest}; border-radius: 2px; }}")
+        self.slider.blockSignals(False)
+        if n:
+            self._set_page(self.page)
+
+    def show_toast(self, text: str, ms: int = 2000):
+        self.toast.setText(text)
+        self.toast.adjustSize()
+        area = self.scroll.geometry()
+        self.toast.move(area.center().x() - self.toast.width() // 2, area.bottom() - self.toast.height() - 30)
+        self.toast.raise_()
+        self.toast.show()
+        self._toast_timer.start(ms)

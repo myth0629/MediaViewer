@@ -1,0 +1,20 @@
+[project]
+name = "mangaviewer"
+version = "0.1.0"
+description = "RTX VSR 업스케일을 지원하는 만화·영상 라이브러리 뷰어 (PySide6)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6", "Pillow>=10.0", "numpy>=1.24", "av>=12.0"]
+
+[project.optional-dependencies]
+vsr = ["nvidia-vfx>=0.2"]   # + CUDA 빌드 PyTorch (README 참고)
+dev = ["pytest", "pyinstaller>=6.0"]
+
+[project.scripts]
+mangaviewer = "mangaviewer.__main__:main"
+
+[tool.setuptools]
+packages = ["mangaviewer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

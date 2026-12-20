@@ -1,0 +1,82 @@
+"""앱 설정과 데이터 폴더 경로."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+APP_NAME = "MangaViewer"
+
+
+def data_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        path = base / APP_NAME
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / APP_NAME
+    else:
+        path = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@dataclass
+class Settings:
+    # 라이브러리
+    view_mode: str = "grid"            # grid | list
+    thumb_size: int = 160              # 표지 너비(px)
+    sort_key: str = "title"            # title | added | read | progress
+    sort_desc: bool = False
+
+    # 리더
+    page_mode: str = "single"          # single | double | webtoon
+    direction: str = "rtl"             # rtl(일본 만화) | ltr
+    fit_mode: str = "page"             # page | width | original
+    cover_alone: bool = True           # 양면 보기에서 첫 페이지(표지)는 단독
+    webtoon_width: int = 900           # 웹툰 모드 기본 폭(논리 px)
+    prefetch: int = 2                  # 앞으로 미리 읽을 화면 수
+    slideshow_interval: float = 5.0    # 자동 넘김 간격(초)
+    slideshow_next_volume: bool = True # 권이 끝나면 다음 권으로 이어서
+
+    # 업스케일
+    upscale_enabled: bool = True
+    upscale_backend: str = "auto"      # auto | vsr | lanczos
+    vsr_quality: str = ""              # 비우면 자동 선택
+    vsr_strength: float = 1.0
+    max_upscale: float = 4.0           # 이 배율 이상은 업스케일하지 않음
+
+    # 영상
+    video_player: str = ""             # 비우면 팟플레이어 자동 감지 → 없으면 윈도우 기본 프로그램
+    video_view_mode: str = "grid"
+    video_thumb_size: int = 260
+    video_sort_key: str = "title"
+    video_sort_desc: bool = False
+    last_tab: int = 0
+
+    window_geometry: str = ""
+    extra: dict = field(default_factory=dict)
+
+    @classmethod
+    def path(cls) -> Path:
+        return data_dir() / "settings.json"
+
+    @classmethod
+    def load(cls) -> "Settings":
+        s = cls()
+        try:
+            raw = json.loads(cls.path().read_text(encoding="utf-8"))
+            names = {f.name for f in fields(cls)}
+            for k, v in raw.items():
+                if k in names:
+                    setattr(s, k, v)
+        except (OSError, ValueError):
+            pass
+        return s
+
+    def save(self) -> None:
+        try:
+            self.path().write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
