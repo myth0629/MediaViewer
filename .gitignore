@@ -4,6 +4,8 @@ __pycache__/
 venv/
 build/
 dist/
+MangaViewer-Setup-*.exe
+MangaViewer-*-win64.zip
 *.egg-info/
 .pytest_cache/
 .idea/

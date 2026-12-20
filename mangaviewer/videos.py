@@ -24,12 +24,12 @@ from .thumbs import ThumbnailLoader
 from .videotools import VideoScanner, make_video_thumb, play, resolve_player, video_thumb_path
 
 ROLE = Qt.ItemDataRole.UserRole + 1
-(C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_PLAYED, C_ADDED) = range(8)
-HEADERS = ["★", "제목", "폴더", "길이", "해상도", "크기", "최근 재생", "추가한 날"]
+(C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_VIEWS, C_PLAYED, C_ADDED) = range(9)
+HEADERS = ["★", "제목", "폴더", "길이", "해상도", "크기", "재생", "최근 재생", "추가한 날"]
 SORTS = [("title", "제목순"), ("added", "최근 추가순"), ("played", "최근 재생순"),
-         ("duration", "길이순"), ("size", "크기순")]
+         ("views", "많이 본 순"), ("duration", "길이순"), ("size", "크기순")]
 HEADER_SORT = {C_FAV: "fav", C_TITLE: "title", C_FOLDER: "title", C_DUR: "duration",
-               C_RES: "res", C_SIZE: "size", C_PLAYED: "played", C_ADDED: "added"}
+               C_RES: "res", C_SIZE: "size", C_VIEWS: "views", C_PLAYED: "played", C_ADDED: "added"}
 CATEGORIES = [("all", "전체"), ("fav", "즐겨찾기"), ("unwatched", "안 본 영상"), ("watched", "본 영상")]
 THUMB_POSITIONS = (0.12, 0.28, 0.45, 0.62, 0.8)
 
@@ -78,6 +78,7 @@ def _sort_key(key: str):
     return {
         "added": lambda v: (v["added_at"], v["_kt"]),
         "played": lambda v: (v["last_played"] or 0, v["_kt"]),
+        "views": lambda v: (v["play_count"], v["last_played"] or 0, v["_kt"]),
         "duration": lambda v: (v["duration"], v["_kt"]),
         "size": lambda v: (v["size"], v["_kt"]),
         "res": lambda v: (v["height"], v["_kt"]),
@@ -203,6 +204,7 @@ class VideoModel(QAbstractTableModel):
             return {
                 C_FAV: "★" if v["favorite"] else "☆", C_TITLE: v["title"], C_FOLDER: v["folder"],
                 C_DUR: fmt_duration(v["duration"]), C_RES: fmt_res(v), C_SIZE: fmt_size(v["size"]),
+                C_VIEWS: f"{v['play_count']}회" if v["play_count"] else "",
                 C_PLAYED: _fmt_time(v["last_played"]), C_ADDED: _fmt_time(v["added_at"]),
             }[col]
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -212,7 +214,7 @@ class VideoModel(QAbstractTableModel):
                 return theme.SUBTEXT
             if v["play_count"]:
                 return QColor("#b8bcc4")
-        if role == Qt.ItemDataRole.TextAlignmentRole and col in (C_FAV, C_DUR, C_RES, C_SIZE):
+        if role == Qt.ItemDataRole.TextAlignmentRole and col in (C_FAV, C_DUR, C_RES, C_SIZE, C_VIEWS):
             return Qt.AlignmentFlag.AlignCenter
         if role == Qt.ItemDataRole.ToolTipRole:
             return v["path"]
@@ -383,6 +385,8 @@ class VideoDelegate(QStyledItemDelegate):
 
 class VideoLibraryWidget(QWidget):
     status_message = Signal(str)
+    settings_requested = Signal()
+    update_requested = Signal()
 
     def __init__(self, db: Database, settings, parent=None):
         super().__init__(parent)
@@ -419,7 +423,7 @@ class VideoLibraryWidget(QWidget):
         for k, label in SORTS:
             self.sort_combo.addItem(label, k)
         self.sort_combo.setCurrentIndex(max(0, self.sort_combo.findData(settings.video_sort_key)))
-        self.sort_combo.currentIndexChanged.connect(self._apply_sort)
+        self.sort_combo.currentIndexChanged.connect(self._sort_combo_changed)
         tb.addWidget(self.sort_combo)
         self.order_btn = QToolButton(checkable=True)
         self.order_btn.setChecked(settings.video_sort_desc)
@@ -446,6 +450,10 @@ class VideoLibraryWidget(QWidget):
             tb.addAction(a)
         self.act_grid.triggered.connect(lambda: self.set_view("grid"))
         self.act_list.triggered.connect(lambda: self.set_view("list"))
+        tb.addSeparator()
+        self.act_update = tb.addAction("⬆ 업데이트", self.update_requested.emit)
+        self.act_update.setToolTip("GitHub에서 새 버전 확인 및 업데이트")
+        tb.addAction("⚙ 설정", self.settings_requested.emit)
 
         self.sidebar = QListWidget(objectName="sidebar")
         self.sidebar.setFixedWidth(210)
@@ -488,7 +496,7 @@ class VideoLibraryWidget(QWidget):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(C_TITLE, QHeaderView.ResizeMode.Stretch)
         for col, w in ((C_FAV, 36), (C_FOLDER, 200), (C_DUR, 80), (C_RES, 70), (C_SIZE, 80),
-                       (C_PLAYED, 100), (C_ADDED, 100)):
+                       (C_VIEWS, 60), (C_PLAYED, 100), (C_ADDED, 100)):
             self.table.setColumnWidth(col, w)
         hh.sectionClicked.connect(self._header_clicked)
         self.table.clicked.connect(lambda i: i.column() == C_FAV and self.toggle_favorite(i.data(ROLE)))
@@ -635,6 +643,13 @@ class VideoLibraryWidget(QWidget):
         else:
             self.proxy.set_filter(category="all", folder=key)
 
+    def _sort_combo_changed(self, _idx):
+        if self.sort_combo.currentData() == "views" and not self.order_btn.isChecked():
+            self.order_btn.blockSignals(True)
+            self.order_btn.setChecked(True)
+            self.order_btn.blockSignals(False)
+        self._apply_sort()
+
     def _apply_sort(self, *_):
         key, desc = self.sort_combo.currentData(), self.order_btn.isChecked()
         self.order_btn.setText("↓ 내림차순" if desc else "↑ 오름차순")
@@ -714,6 +729,8 @@ class VideoLibraryWidget(QWidget):
         for v in items:
             self.db.mark_video_played(v["id"])
             self.model.update(v["id"], play_count=v["play_count"] + 1, last_played=now)
+        if self.model.sort_key in ("played", "views"):
+            self.model.resort()
         self._sidebar_timer.start()
         title = items[0]["title"] + (f" 외 {len(items) - 1}개" if len(items) > 1 else "")
         self.status_message.emit(f"▶ {how}(으)로 재생: {title}")
@@ -732,6 +749,8 @@ class VideoLibraryWidget(QWidget):
             fresh = {"play_count": max(1, v["play_count"]), "last_played": v["last_played"] or time.time()} \
                 if watched else {"play_count": 0, "last_played": None}
             self.model.update(v["id"], **fresh)
+        if self.model.sort_key in ("played", "views"):
+            self.model.resort()
         self._sidebar_timer.start()
 
     def _next_thumb(self, items):
@@ -806,6 +825,10 @@ class VideoLibraryWidget(QWidget):
                 added = True
         if added:
             self.rescan()
+
+    def set_update_available(self, tag: str):
+        self.act_update.setText(f"⬆ {tag} 업데이트")
+        self.act_update.setToolTip(f"새 버전 {tag} 을 사용할 수 있습니다")
 
     def shutdown(self):
         if self.scanner:

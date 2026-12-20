@@ -108,6 +108,7 @@ class PageCanvas(QWidget):
 class ReaderWidget(QWidget):
     closed = Signal()
     progress_saved = Signal(int, int)       # comic_id, page
+    read_count_changed = Signal(int, int)   # comic_id, read_count
     favorite_changed = Signal(int, bool)
     fullscreen_requested = Signal()
 
@@ -317,6 +318,10 @@ class ReaderWidget(QWidget):
     def _on_opened(self, token, n):
         if token != self.token:
             return
+        if self.comic and n > 0:
+            self.db.increment_read_count(self.comic["id"])
+            self.comic["read_count"] = self.comic.get("read_count", 0) + 1
+            self.read_count_changed.emit(self.comic["id"], self.comic["read_count"])
         if n != len(self.sizes):   # 스캔 이후 파일이 바뀐 경우
             self.sizes = [(0, 0)] * n
             self.page = min(self.page, max(0, n - 1))

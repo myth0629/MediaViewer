@@ -30,17 +30,18 @@ from .thumbs import ThumbnailLoader
 
 COMIC_ROLE = Qt.ItemDataRole.UserRole + 1
 
-(COL_FAV, COL_TITLE, COL_AUTHOR, COL_WORK, COL_VOL, COL_PAGES, COL_PROGRESS, COL_READ, COL_ADDED,
- COL_KIND) = range(10)
-HEADERS = ["★", "제목", "작가", "작품", "권", "페이지", "진행률", "최근 읽음", "추가한 날", "형식"]
+(COL_FAV, COL_TITLE, COL_AUTHOR, COL_WORK, COL_VOL, COL_PAGES, COL_PROGRESS, COL_VIEWS, COL_READ,
+ COL_ADDED, COL_KIND) = range(11)
+HEADERS = ["★", "제목", "작가", "작품", "권", "페이지", "진행률", "조회", "최근 읽음", "추가한 날", "형식"]
 
 SORTS = [("title", "작품·권순"), ("author", "작가순"), ("added", "최근 추가순"), ("read", "최근 읽은순"),
-         ("progress", "진행률순")]
+         ("views", "많이 본 순"), ("progress", "진행률순")]
 GROUP_MODES = [("work", "작품별"), ("author", "작가별"), ("folder", "폴더별")]
 UNKNOWN = {"work": "작품 정보 없음", "author": "작가 미상", "folder": "(최상위 폴더)"}
 HEADER_SORT = {COL_FAV: "fav", COL_TITLE: "title", COL_AUTHOR: "author", COL_WORK: "title",
                COL_VOL: "title", COL_PAGES: "pages",
-               COL_PROGRESS: "progress", COL_READ: "read", COL_ADDED: "added", COL_KIND: "kind"}
+               COL_PROGRESS: "progress", COL_VIEWS: "views", COL_READ: "read", COL_ADDED: "added",
+               COL_KIND: "kind"}
 
 CATEGORIES = [("all", "전체"), ("reading", "읽는 중"), ("fav", "즐겨찾기"),
               ("unread", "안 읽음"), ("done", "다 읽음")]
@@ -92,6 +93,8 @@ def _sort_key(key: str):
         return lambda c: (c["added_at"], c["_kt"])
     if key == "read":
         return lambda c: (c["last_read"] or 0, c["_kt"])
+    if key == "views":
+        return lambda c: (c.get("read_count", 0), c["last_read"] or 0, c["_kt"])
     if key == "progress":
         return lambda c: (progress_of(c), c["_kt"])
     if key == "pages":
@@ -250,6 +253,8 @@ class ComicModel(QAbstractTableModel):
                 if is_done(c):
                     return "다 읽음"
                 return f"{c['last_page'] + 1}/{c['page_count']} ({progress_of(c):.0%})"
+            if col == COL_VIEWS:
+                return f"{c.get('read_count', 0)}회" if c.get("read_count") else ""
             if col == COL_READ:
                 return _fmt_time(c["last_read"])
             if col == COL_ADDED:
@@ -259,9 +264,9 @@ class ComicModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == COL_FAV:
                 return theme.ACCENT if c["favorite"] else theme.SUBTEXT
-            if col in (COL_WORK, COL_VOL, COL_PAGES, COL_READ, COL_ADDED, COL_KIND):
+            if col in (COL_WORK, COL_VOL, COL_PAGES, COL_VIEWS, COL_READ, COL_ADDED, COL_KIND):
                 return theme.SUBTEXT
-        if role == Qt.ItemDataRole.TextAlignmentRole and col in (COL_FAV, COL_VOL, COL_PAGES, COL_KIND):
+        if role == Qt.ItemDataRole.TextAlignmentRole and col in (COL_FAV, COL_VOL, COL_PAGES, COL_VIEWS, COL_KIND):
             return Qt.AlignmentFlag.AlignCenter
         if role == Qt.ItemDataRole.ToolTipRole:
             return c["path"]
@@ -463,6 +468,7 @@ class LibraryWidget(QWidget):
     status_message = Signal(str)
     rescan_requested = Signal()
     settings_requested = Signal()
+    update_requested = Signal()
     roots_changed = Signal()
 
     def __init__(self, db: Database, settings, parent=None):
@@ -500,7 +506,7 @@ class LibraryWidget(QWidget):
             self.sort_combo.addItem(label, key)
         idx = self.sort_combo.findData(settings.sort_key)
         self.sort_combo.setCurrentIndex(max(0, idx))
-        self.sort_combo.currentIndexChanged.connect(self._apply_sort)
+        self.sort_combo.currentIndexChanged.connect(self._sort_combo_changed)
         tb.addWidget(self.sort_combo)
         self.order_btn = QToolButton()
         self.order_btn.setCheckable(True)
@@ -529,6 +535,8 @@ class LibraryWidget(QWidget):
         self.act_grid.triggered.connect(lambda: self.set_view("grid"))
         self.act_list.triggered.connect(lambda: self.set_view("list"))
         tb.addSeparator()
+        self.act_update = tb.addAction("⬆ 업데이트", self.update_requested.emit)
+        self.act_update.setToolTip("GitHub에서 새 버전 확인 및 업데이트")
         tb.addAction("⚙ 설정", self.settings_requested.emit)
 
         # 사이드바
@@ -589,7 +597,7 @@ class LibraryWidget(QWidget):
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(COL_TITLE, QHeaderView.ResizeMode.Stretch)
         for col, w in ((COL_FAV, 36), (COL_AUTHOR, 140), (COL_WORK, 180), (COL_VOL, 50),
-                       (COL_PAGES, 70), (COL_PROGRESS, 140),
+                       (COL_PAGES, 70), (COL_PROGRESS, 140), (COL_VIEWS, 60),
                        (COL_READ, 100), (COL_ADDED, 100), (COL_KIND, 60)):
             self.table.setColumnWidth(col, w)
         hh.setSectionsClickable(True)
@@ -726,6 +734,13 @@ class LibraryWidget(QWidget):
             self.proxy.set_filter(category=key, group=None)
         else:
             self.proxy.set_filter(category="all", group=(self._group_mode(), key))
+
+    def _sort_combo_changed(self, _idx):
+        if self.sort_combo.currentData() == "views" and not self.order_btn.isChecked():
+            self.order_btn.blockSignals(True)
+            self.order_btn.setChecked(True)
+            self.order_btn.blockSignals(False)
+        self._apply_sort()
 
     def _apply_sort(self, *_):
         key = self.sort_combo.currentData()
@@ -880,15 +895,20 @@ class LibraryWidget(QWidget):
 
     def _reset_progress(self, c):
         self.db.reset_progress(c["id"])
-        self.model.update(c["id"], last_page=0, last_read=None)
+        self.model.update(c["id"], last_page=0, last_read=None, read_count=0)
+        if self.model.sort_key in ("read", "progress", "views"):
+            self.model.resort()
         self._sidebar_timer.start()
 
     def on_progress(self, comic_id: int, page: int):
         self.model.update(comic_id, last_page=page, last_read=time.time())
 
+    def on_read_count_changed(self, comic_id: int, count: int):
+        self.model.update(comic_id, read_count=count)
+
     def refresh_counts(self):
         self._rebuild_sidebar()
-        if self.model.sort_key in ("read", "progress"):
+        if self.model.sort_key in ("read", "progress", "views"):
             self.model.resort()
 
     def on_favorite_changed(self, comic_id: int, fav: bool):
@@ -930,6 +950,10 @@ class LibraryWidget(QWidget):
                 added = True
         if added:
             self.roots_changed.emit()
+
+    def set_update_available(self, tag: str):
+        self.act_update.setText(f"⬆ {tag} 업데이트")
+        self.act_update.setToolTip(f"새 버전 {tag} 을 사용할 수 있습니다")
 
     def shutdown(self):
         self.model.loader.shutdown()

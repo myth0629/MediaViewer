@@ -70,6 +70,9 @@ class Database:
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE comics ADD COLUMN {name} {decl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_comics_work ON comics(work, author)")
+        if "read_count" not in cols:
+            self.conn.execute("ALTER TABLE comics ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute("UPDATE comics SET read_count = 1 WHERE last_read IS NOT NULL")
 
     def close(self):
         self.conn.close()
@@ -146,8 +149,12 @@ class Database:
                           (page, time.time(), comic_id))
         self.conn.commit()
 
+    def increment_read_count(self, comic_id: int):
+        self.conn.execute("UPDATE comics SET read_count = read_count + 1 WHERE id=?", (comic_id,))
+        self.conn.commit()
+
     def reset_progress(self, comic_id: int):
-        self.conn.execute("UPDATE comics SET last_page=0, last_read=NULL WHERE id=?", (comic_id,))
+        self.conn.execute("UPDATE comics SET last_page=0, last_read=NULL, read_count=0 WHERE id=?", (comic_id,))
         self.conn.commit()
 
     def remove(self, comic_id: int):

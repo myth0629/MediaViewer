@@ -27,7 +27,7 @@ class Settings:
     # 라이브러리
     view_mode: str = "grid"            # grid | list
     thumb_size: int = 160              # 표지 너비(px)
-    sort_key: str = "title"            # title | added | read | progress
+    sort_key: str = "title"            # title | author | added | read | views | progress
     sort_desc: bool = False
 
     # 리더
@@ -56,6 +56,7 @@ class Settings:
     last_tab: int = 0
 
     window_geometry: str = ""
+    check_updates_on_start: bool = True
     extra: dict = field(default_factory=dict)
 
     @classmethod

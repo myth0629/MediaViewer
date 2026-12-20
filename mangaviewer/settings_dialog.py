@@ -1,13 +1,18 @@
 import os
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QVBoxLayout)
 
+from . import __version__
+from .updater import is_frozen
 from .videotools import find_potplayer
 
 
 class SettingsDialog(QDialog):
+    update_requested = Signal()
+
     def __init__(self, settings, status: str, qualities: list[str], parent=None):
         super().__init__(parent)
         self.setWindowTitle("설정")
@@ -70,6 +75,19 @@ class SettingsDialog(QDialog):
         hint.setStyleSheet("color: #9aa0a8;")
         h.addRow(hint)
 
+        info = QGroupBox("정보 및 업데이트")
+        u = QFormLayout(info)
+        ver_row = QHBoxLayout()
+        mode = "설치 버전" if is_frozen() else "소스 실행"
+        ver_row.addWidget(QLabel(f"v{__version__} ({mode})"), 1)
+        check_btn = QPushButton("업데이트 확인…")
+        check_btn.clicked.connect(self.update_requested.emit)
+        ver_row.addWidget(check_btn)
+        u.addRow("현재 버전", ver_row)
+        self.check_updates = QCheckBox("시작할 때 새 버전 자동 확인")
+        self.check_updates.setChecked(s.check_updates_on_start)
+        u.addRow(self.check_updates)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -77,6 +95,7 @@ class SettingsDialog(QDialog):
         lay.addWidget(up)
         lay.addWidget(rd)
         lay.addWidget(vd)
+        lay.addWidget(info)
         lay.addWidget(buttons)
 
     def _browse_player(self):
@@ -97,4 +116,5 @@ class SettingsDialog(QDialog):
         s.webtoon_width = self.webtoon_w.value()
         s.prefetch = self.prefetch.value()
         s.video_player = self.player.text().strip().strip('"')
+        s.check_updates_on_start = self.check_updates.isChecked()
         return before != (s.upscale_backend, s.vsr_quality, s.vsr_strength)

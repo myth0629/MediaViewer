@@ -4,18 +4,23 @@
 
 PySide6로 만든 데스크톱 만화 뷰어입니다. 영상 탭도 있습니다. NVIDIA RTX Video Super Resolution(VSR)으로 페이지를 업스케일합니다.
 
-## 다운로드
-[Releases](../../releases) 페이지에서 `MangaViewer-버전-win64.zip`을 받아 압축을 풀고 `MangaViewer.exe`를 실행하면 됩니다.
+## 다운로드 및 설치
+[Releases](../../releases) 페이지에서 아래 중 하나를 받아 사용하세요.
+- **설치 버전(권장)**: `MangaViewer-Setup-v버전.exe`를 실행하면 사용자 폴더(`%LOCALAPPDATA%\Programs\MediaViewer`)에 설치되고 시작 메뉴 바로가기가 만들어집니다.
+  - 설치 후에는 프로그램 상단의 **⬆ 업데이트** 버튼(또는 **⚙ 설정 → 업데이트 확인**)으로 GitHub Releases의 새 버전을 확인하고 바로 다운로드·자동 업데이트할 수 있습니다.
+  - DB와 설정(`%APPDATA%\MangaViewer`)은 업데이트해도 그대로 유지됩니다.
+- **포터블 버전**: `MangaViewer-v버전-win64.zip`을 압축 해제해 `MangaViewer.exe`를 실행합니다.
 
-배포용 exe에는 용량 때문에 PyTorch가 들어 있지 않습니다. 그래서 업스케일은 Lanczos로 동작합니다. RTX VSR을 쓰려면 아래 **소스로 실행** 방법을 따르세요.
+배포용 exe에는 용량 때문에 PyTorch가 들어 있지 않습니다. 그래서 업스케일은 Lanczos로 동작합니다. RTX VSR을 쓰려면 아래 **소스로 실행** 방법을 따르세요(소스 실행에서도 **⬆ 업데이트** 버튼으로 `git pull` 및 재시작이 가능합니다).
 
 ## 개발 / 배포
 - 테스트: `pip install -e .[dev]` 후 `pytest`
 - exe 빌드: `pyinstaller MangaViewer.spec` → 결과는 `dist/MangaViewer/`에 생깁니다.
+- 설치 파일 빌드(선택): [Inno Setup 6](https://jrsoftware.org/isinfo.php) 설치 후 `iscc /DAppVersion=0.1.0 installer\MangaViewer.iss`
 - 릴리스:
-  1. `pyproject.toml`의 버전을 올립니다.
-  2. `git tag v0.1.0 && git push --tags`를 실행합니다.
-  3. GitHub Actions가 윈도우에서 빌드해 Releases에 zip을 올립니다.
+  1. `pyproject.toml`과 `mangaviewer/__init__.py`의 버전을 올립니다.
+  2. 커밋 후 `git tag v0.2.0 && git push && git push --tags`를 실행합니다.
+  3. GitHub Actions가 윈도우에서 테스트·exe·설치 파일(`.exe`)·포터블(`.zip`)을 빌드해 Releases에 올립니다.
 - `main`에 푸시하거나 PR을 열면 CI가 자동으로 테스트를 돌립니다.
 
 ## 실행 (소스로 실행)
@@ -169,7 +174,10 @@ mangaviewer/
   meta.py               작가/작품/권 분석 (ComicInfo.xml, 파일 이름, 규칙)
   meta_dialog.py        작가/작품 일괄 편집 창
   settings_dialog.py    설정 창
+  updater.py            GitHub Releases 연동 업데이트 확인·다운로드·자동 설치
   mainwindow.py         화면 전환, 전체 화면, 연결
+installer/
+  MangaViewer.iss       Windows 설치 파일(Inno Setup 6) 스크립트
 ```
 
 ## 다음에 붙이기 좋은 것

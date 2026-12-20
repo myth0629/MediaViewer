@@ -1,5 +1,5 @@
-from PySide6.QtCore import QByteArray, Qt
-from PySide6.QtWidgets import QMainWindow, QStackedWidget, QTabWidget
+from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QTabWidget
 
 from .config import Settings
 from .db import Database
@@ -8,6 +8,7 @@ from .pageworker import PageWorker
 from .reader import ReaderWidget
 from .scanner import Scanner
 from .settings_dialog import SettingsDialog
+from .updater import ReleaseInfo, UpdateChecker, UpdateDialog, is_newer
 from .videos import VideoLibraryWidget
 
 
@@ -22,6 +23,8 @@ class MainWindow(QMainWindow):
         self.upscale_status = "업스케일러 준비 중…"
         self.vsr_qualities: list[str] = []
         self.scanner: Scanner | None = None
+        self._latest_release: ReleaseInfo | None = None
+        self._update_checker: UpdateChecker | None = None
 
         self.library = LibraryWidget(self.db, self.settings)
         self.videos = VideoLibraryWidget(self.db, self.settings)
@@ -43,9 +46,13 @@ class MainWindow(QMainWindow):
         self.library.rescan_requested.connect(self.rescan)
         self.library.roots_changed.connect(self.rescan)
         self.library.settings_requested.connect(self.open_settings)
+        self.library.update_requested.connect(self.open_updater)
         self.videos.status_message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.videos.settings_requested.connect(self.open_settings)
+        self.videos.update_requested.connect(self.open_updater)
         self.reader.closed.connect(self.show_library)
         self.reader.progress_saved.connect(self.library.on_progress)
+        self.reader.read_count_changed.connect(self.library.on_read_count_changed)
         self.reader.favorite_changed.connect(self.library.on_favorite_changed)
         self.reader.fullscreen_requested.connect(self.toggle_fullscreen)
         self.worker.status.connect(self._on_upscaler_status)
@@ -58,6 +65,8 @@ class MainWindow(QMainWindow):
         self.videos.reload()
         self.rescan()
         self.videos.rescan()
+        if self.settings.check_updates_on_start:
+            QTimer.singleShot(2500, self._check_updates_silently)
 
     def _on_upscaler_status(self, msg, qualities):
         self.upscale_status = msg
@@ -113,6 +122,7 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         dlg = SettingsDialog(self.settings, self.upscale_status, self.vsr_qualities, self)
+        dlg.update_requested.connect(self.open_updater)
         if dlg.exec():
             if dlg.apply(self.settings):
                 self.upscale_status = "업스케일러 다시 준비 중…"
@@ -121,7 +131,40 @@ class MainWindow(QMainWindow):
             self.videos.update_player_label()
             self.settings.save()
 
+    def _check_updates_silently(self):
+        self._update_checker = UpdateChecker()
+        self._update_checker.found.connect(self._on_update_found)
+        self._update_checker.start()
+
+    def _on_update_found(self, info: ReleaseInfo):
+        self._latest_release = info
+        self.library.set_update_available(info.tag)
+        self.videos.set_update_available(info.tag)
+        self.statusBar().showMessage(
+            f"새 버전 {info.tag} 이 출시되었습니다 · 상단 '⬆ 업데이트' 버튼으로 설치할 수 있습니다", 10000
+        )
+
+    def open_updater(self):
+        dlg = UpdateDialog(release=self._latest_release, parent=self)
+        dlg.quit_requested.connect(self._quit_for_update)
+        dlg.exec()
+        if dlg.release and is_newer(dlg.release.version):
+            self._latest_release = dlg.release
+            self.library.set_update_available(dlg.release.tag)
+            self.videos.set_update_available(dlg.release.tag)
+
+    def _quit_for_update(self):
+        self.close()
+        app = QApplication.instance()
+        if app:
+            app.quit()
+
     def closeEvent(self, e):
+        if self._update_checker:
+            try:
+                self._update_checker.found.disconnect()
+            except RuntimeError:
+                pass
         self.reader.save_progress()
         if self.scanner:
             self.scanner.stop()

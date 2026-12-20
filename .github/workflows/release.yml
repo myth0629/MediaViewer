@@ -1,5 +1,5 @@
 name: Release
-# v0.1.0 같은 태그를 올리면 윈도우용 exe 를 빌드해서 GitHub Releases 에 올린다.
+# v0.1.0 같은 태그를 올리면 윈도우용 설치 파일(.exe)과 포터블(.zip)을 빌드해서 GitHub Releases 에 올린다.
 on:
   push:
     tags: ["v*"]
@@ -19,16 +19,45 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
       - run: pyinstaller --noconfirm MangaViewer.spec
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $v = "${{ github.ref_name }}".TrimStart("v", "V")
+          } else {
+            $v = (python -c "import mangaviewer; print(mangaviewer.__version__)").Trim()
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "tag=v$v" >> $env:GITHUB_OUTPUT
       - name: Zip
         shell: pwsh
-        run: Compress-Archive -Path dist/MangaViewer/* -DestinationPath MangaViewer-${{ github.ref_name }}-win64.zip
+        run: Compress-Archive -Path dist/MangaViewer/* -DestinationPath MangaViewer-${{ steps.ver.outputs.tag }}-win64.zip
+      - name: Build Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $cand = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\MangaViewer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: MangaViewer-*-win64.zip
+          files: |
+            MangaViewer-Setup-v*.exe
+            MangaViewer-*-win64.zip
           generate_release_notes: true
       - uses: actions/upload-artifact@v4
         if: "!startsWith(github.ref, 'refs/tags/')"
         with:
           name: MangaViewer-win64
-          path: MangaViewer-*-win64.zip
+          path: |
+            MangaViewer-Setup-v*.exe
+            MangaViewer-*-win64.zip
