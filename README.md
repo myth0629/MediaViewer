@@ -39,7 +39,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements-vsr.txt
 ```
 - 최신 GeForce 드라이버가 필요합니다.
-- 설정이 끝나면 하단 상태 표시줄에 `RTX VSR 사용 중 · (GPU 이름) · (품질)`이 나옵니다.
+- 설정이 끝나면 **⚙ 설정 → 업스케일 → 현재 상태**에 `RTX VSR 사용 중 · (GPU 이름) · (품질)`이 나옵니다.
 - 설치가 안 됐거나 GPU가 지원하지 않으면 자동으로 Lanczos로 바뀝니다.
 - 리더 오른쪽 아래에 지금 보이는 쪽을 어떤 방식으로 처리했는지 나옵니다. 예: `RTX VSR ×1.75`, `축소 ×0.60`
 

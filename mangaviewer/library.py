@@ -28,6 +28,7 @@ from .cache import ByteLRU
 from .db import Database
 from .sources import natural_key
 from .thumbs import ThumbnailLoader
+from .widgets import install_column_menu
 
 COMIC_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -82,6 +83,14 @@ def group_value(c: dict, mode: str) -> str:
     if mode == "folder":
         return c["series"]
     return c["work"] or c["series"]
+
+
+def display_name(c: dict) -> str:
+    """사람에게 보여 줄 이름: 작품을 알면 "작품 N권", 모르면 파일 이름."""
+    work, vol = c.get("work"), c.get("volume")
+    if not work:
+        return c.get("title") or ""
+    return f"{work} {vol:g}권" if vol is not None else work
 
 
 def fmt_vol(v) -> str:
@@ -139,7 +148,7 @@ class ComicModel(QAbstractTableModel):
         tag_str = " ".join(tags) + " " + " ".join("#" + t for t in tags) if tags else ""
         c["_fold"] = "\n".join((c["title"], c["series"], c["author"], c["work"], tag_str)).casefold()
         # 표지 아래 이름: 작품을 알면 "작품 N권", 모르면 파일 이름
-        c["_disp"] = (f"{c['work']} {vol:g}권" if vol is not None else c["work"]) if c["work"] else c["title"]
+        c["_disp"] = display_name(c)
         return c
 
     def _reindex(self):
@@ -777,6 +786,10 @@ class LibraryWidget(QWidget):
             self.table.setColumnWidth(col, w)
         hh.setSectionsClickable(True)
         hh.sectionClicked.connect(self._header_clicked)
+        # 기본으로는 자주 보는 열만, 나머지는 머리글 오른쪽 클릭으로 켠다 (제목 열이 잘리지 않도록)
+        install_column_menu(self.table, settings, "list_hidden_cols",
+                            default_hidden={COL_PAGES, COL_VIEWS, COL_MTIME, COL_TAGS, COL_KIND},
+                            locked={COL_TITLE})
         self.table.clicked.connect(self._table_clicked)
         self.table.viewport().installEventFilter(self)
 

@@ -402,6 +402,12 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         p.drawLine(QPointF(7.0, 15.8), QPointF(10.0, 15.8))
         p.drawLine(QPointF(12.2, 15.8), QPointF(17.0, 15.8))
 
+    elif name == "more":
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        for x in (6.0, 12.0, 18.0):
+            p.drawEllipse(QPointF(x, 12.0), 1.7, 1.7)
+
     elif name == "external":
         p.drawLine(QPointF(14.0, 5.0), QPointF(19.0, 5.0))
         p.drawLine(QPointF(19.0, 5.0), QPointF(19.0, 10.0))

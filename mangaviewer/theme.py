@@ -149,6 +149,78 @@ QToolButton[updateBadge="true"]:hover {
     background: rgba(232, 163, 61, 0.24);
 }
 
+/* ── 툴바 묶음 구분선 & 세그먼트 컨트롤 ── */
+QFrame#barSep {
+    background: #2a303c;
+    border: none;
+}
+QFrame#segmented {
+    background: #14171d;
+    border: 1px solid #2a303c;
+    border-radius: 8px;
+}
+QToolButton[segment="true"] {
+    color: #8c94a3;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 11px;
+}
+QToolButton[segment="true"]:hover {
+    background: #222630;
+    color: #eaedf2;
+}
+QToolButton[segment="true"]:checked {
+    background: #2a303c;
+    border: 1px solid rgba(232, 163, 61, 0.35);
+    color: #f2b75c;
+    font-weight: 600;
+}
+QToolButton#moreBtn::menu-indicator { image: none; width: 0; }
+QToolButton#moreBtn[active="true"] {
+    color: #f2b75c;
+    background: rgba(232, 163, 61, 0.12);
+}
+
+/* ── 설정 창: 왼쪽 분류 목록 + 페이지 ── */
+QListWidget#settingsNav {
+    background: #14171d;
+    border: 1px solid #252a35;
+    border-radius: 10px;
+    padding: 6px;
+    outline: none;
+}
+QListWidget#settingsNav::item {
+    color: #a3abb9;
+    padding: 8px 10px;
+    border-radius: 6px;
+    margin: 1px 0;
+}
+QListWidget#settingsNav::item:hover:!selected {
+    background: #1f242d;
+    color: #e3e7ee;
+}
+QListWidget#settingsNav::item:selected {
+    background: #262b36;
+    color: #f2b75c;
+}
+QScrollArea#settingsScroll {
+    background: transparent;
+    border: none;
+}
+QWidget#settingsPage {
+    background: transparent;
+}
+QLabel#pageTitle {
+    color: #eef1f5;
+    font-size: 16px;
+    font-weight: 600;
+    padding: 2px 2px 0 2px;
+}
+QLabel#hint {
+    color: #8c94a3;
+    font-size: 12px;
+}
+
 /* ── 버튼 ── */
 QPushButton {
     background: #252a35;
