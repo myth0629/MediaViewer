@@ -62,6 +62,11 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
         theme.apply_dark_titlebar(self)
         self.settings = Settings.load()
+        try:
+            from .mpv_runtime import cleanup_stale_mpv_files
+            cleanup_stale_mpv_files()   # 지난번에 교체·삭제하고 남겨 둔 libmpv 파일 정리
+        except Exception:
+            pass
         self.db = Database()
         self.worker = PageWorker()
         self.upscale_status = "업스케일러 준비 중…"
@@ -434,13 +439,20 @@ class MainWindow(QMainWindow):
             self._active_video_tab_id = tid
             self.stack.setCurrentWidget(self.video_player)
             if self._loaded_video_tab_id != tid:
-                self._loaded_video_tab_id = tid
                 fresh = self.db.get_video(st.video["id"]) or st.video
                 count_play = not st.counted
-                st.counted = True
-                self.video_player.open_video(
+                ok = self.video_player.open_video(
                     fresh, start_sec=st.position, playlist=st.playlist, count_play=count_play
                 )
+                # 열기에 실패하면 이 탭을 '불러온 탭'으로 표시하지 않는다. 그러지 않으면 다음 탭 전환 때
+                # 이전 탭의 영상 정보가 이 탭 상태에 덮어써지고, 이 탭은 다시 열기를 시도하지 않는다.
+                if ok:
+                    self._loaded_video_tab_id = tid
+                    st.counted = True
+                elif self._loaded_video_tab_id is not None:
+                    # 이전 탭의 영상이 이 탭 화면에 남지 않도록 놓아 준다 (돌아가면 다시 열림)
+                    self.video_player.release()
+                    self._loaded_video_tab_id = None
             self.video_player.setFocus()
             return
 
@@ -578,12 +590,16 @@ class MainWindow(QMainWindow):
         for tid, st in list(self._comic_tabs.items()):
             if st.comic["id"] in gone:
                 self.close_tab_by_id(tid)
+        # 탭을 닫아도 zip 핸들은 작업자 스레드가 조금 뒤에 닫는다. 휴지통으로 보내기 전에 기다린다.
+        self.reader.wait_released(2.0)
 
     def _on_videos_deleted(self, video_ids: list[int]):
         gone = set(video_ids)
         for tid, st in list(self._video_tabs.items()):
             if st.video["id"] in gone:
                 self.close_video_tab_by_id(tid)
+        # mpv 도 stop 뒤에 파일을 비동기로 놓으므로 실제로 놓을 때까지 기다린다
+        self.video_player.wait_released(2.0)
 
     def _open_help_if_not_typing(self):
         from PySide6.QtWidgets import QLineEdit, QPlainTextEdit
@@ -717,14 +733,18 @@ class MainWindow(QMainWindow):
             self.close_video_tab_by_id(tid)
         self.video_player.shutdown_engine()
         try:
-            remove_mpv_runtime()
+            done_now = remove_mpv_runtime()
         except OSError as e:
             QMessageBox.warning(parent, "삭제 실패", f"파일이 사용 중이거나 삭제할 수 없습니다:\n{e}")
             return
         if self._settings_dlg is not None:
             self._settings_dlg.refresh_mpv_state()
         self.videos.update_player_label()
-        self.statusBar().showMessage("libmpv 런타임을 삭제했습니다", 5000)
+        if done_now:
+            self.statusBar().showMessage("libmpv 런타임을 삭제했습니다", 5000)
+        else:
+            # 이번 실행에서 불러온 DLL 은 앱을 끌 때까지 지울 수 없어, 다음 실행 때 마저 지운다
+            self.statusBar().showMessage("libmpv 런타임을 삭제했습니다 (남은 파일은 앱을 다시 켤 때 정리돼요)", 8000)
 
     def _install_vsr(self):
         from .vsr_runtime import VsrInstallDialog

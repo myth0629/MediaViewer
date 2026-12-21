@@ -1229,6 +1229,8 @@ class VideoLibraryWidget(QWidget):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
+        # 재생 중인 탭을 먼저 닫아야 Windows 에서 파일 삭제가 막히지 않는다
+        self.videos_deleted.emit([v["id"] for v in items])
         ok_paths, failed = [], []
         for v in items:
             try:
@@ -1244,7 +1246,13 @@ class VideoLibraryWidget(QWidget):
 
     def find_duplicates(self):
         from .fileops import DuplicatesDialog
-        dlg = DuplicatesDialog("video", self.model.rows, self._on_trashed_paths, self)
+        dlg = DuplicatesDialog(
+            "video",
+            self.model.rows,
+            self._on_trashed_paths,
+            self,
+            on_before_trash=lambda items: self.videos_deleted.emit([v["id"] for v in items]),
+        )
         dlg.exec()
 
     def _activated(self, idx):
@@ -1542,7 +1550,10 @@ class VideoLibraryWidget(QWidget):
     def add_folder(self):
         path = QFileDialog.getExistingDirectory(self, "영상이 들어 있는 폴더 선택")
         if path:
-            self.db.add_video_root(path)
+            covered = self.db.add_video_root(path)
+            if covered:
+                self.status_message.emit(f"이미 등록된 폴더 안에 있어요: {covered}")
+                return
             self.rescan()
 
     def _fill_roots_menu(self):
@@ -1565,8 +1576,11 @@ class VideoLibraryWidget(QWidget):
         for url in e.mimeData().urls():
             p = url.toLocalFile()
             if os.path.isdir(p):
-                self.db.add_video_root(p)
-                added = True
+                covered = self.db.add_video_root(p)
+                if covered:
+                    self.status_message.emit(f"이미 등록된 폴더 안에 있어요: {covered}")
+                else:
+                    added = True
         if added:
             self.rescan()
 

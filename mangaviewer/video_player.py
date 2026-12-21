@@ -158,6 +158,7 @@ class VideoPlayerWidget(QWidget):
         self.video: dict | None = None
         self.playlist: list[dict] | None = None
         self._engine: MpvEngine | None = None
+        self._pending_play_count: int | None = None   # 파일이 실제로 열리면 올릴 재생 횟수 (video id)
         self._position = 0.0
         self._duration = 0.0
         self._paused = True
@@ -334,6 +335,7 @@ class VideoPlayerWidget(QWidget):
         eng.speed_changed.connect(self._on_speed)
         eng.video_size_changed.connect(self._on_video_size)
         eng.file_loaded.connect(self._on_file_loaded)
+        eng.end_file.connect(self._on_end_file)
         eng.eof_reached.connect(self._on_eof)
         eng.tracks_changed.connect(self._on_tracks)
         eng.vsr_active_changed.connect(self._on_vsr_status)
@@ -355,6 +357,10 @@ class VideoPlayerWidget(QWidget):
     def open_video(self, video: dict, start_sec: float | None = None, playlist=_KEEP_PLAYLIST,
                    count_play: bool = True, paused: bool = False, _keep_rand_history: bool = False) -> bool:
         self.save_position()
+        if not os.path.exists(video["path"]):
+            # 지워졌거나 옮겨진 파일: 검은 화면 대신 알리고, 재생 횟수도 올리지 않는다
+            self.show_toast(f"파일을 찾을 수 없어요: {os.path.basename(video['path'])}", 4000)
+            return False
         if not self._ensure_engine():
             return False
         if playlist is not _KEEP_PLAYLIST:
@@ -390,12 +396,9 @@ class VideoPlayerWidget(QWidget):
         self._transparent_timer.start()
         self._save_timer.start()
 
-        if count_play:
-            now = time.time()
-            self.db.mark_video_played(video["id"])
-            self.video["play_count"] = int(self.video.get("play_count") or 0) + 1
-            self.video["last_played"] = now
-            self.played_counted.emit(video["id"], self.video["play_count"], now)
+        # 재생 횟수는 mpv 가 파일을 실제로 연 뒤(file_loaded)에 올린다.
+        # 예전엔 열기 전에 올려서, 깨졌거나 없는 파일도 '봄'으로 표시됐다.
+        self._pending_play_count = video["id"] if count_play else None
 
         self._sync_controls()
         self.video_changed.emit(self.video)
@@ -413,6 +416,12 @@ class VideoPlayerWidget(QWidget):
         self.video = None
         if self._engine:
             self._engine.stop()
+
+    def wait_released(self, timeout: float = 2.0) -> bool:
+        """release() 뒤 열려 있던 영상 파일이 실제로 닫힐 때까지 기다린다 (삭제 전에 호출)."""
+        if self._engine is None:
+            return True
+        return self._engine.wait_idle(timeout)
 
     def close_player(self):
         self.pause_for_tab_switch()
@@ -435,7 +444,27 @@ class VideoPlayerWidget(QWidget):
         return self._position
 
     # ── 엔진 시그널 핸들러 ────────────────────────────────
+    def _count_pending_play(self):
+        vid, self._pending_play_count = self._pending_play_count, None
+        if vid is None or not self.video or self.video["id"] != vid:
+            return
+        now = time.time()
+        self.db.mark_video_played(vid)
+        self.video["play_count"] = int(self.video.get("play_count") or 0) + 1
+        self.video["last_played"] = now
+        self.played_counted.emit(vid, self.video["play_count"], now)
+
+    def _on_end_file(self, reason: int, error: int):
+        MPV_END_FILE_REASON_ERROR = 4
+        if reason != MPV_END_FILE_REASON_ERROR or not self.video:
+            return
+        self._pending_play_count = None
+        name = self.video.get("title") or os.path.basename(self.video["path"])
+        self.title.setText(f"{name}  ·  열 수 없음")
+        self.show_toast(f"영상을 열지 못했어요 (오류 {error})", 4000)
+
     def _on_file_loaded(self):
+        self._count_pending_play()
         self._transparent_timer.start()
         if self._engine:
             self._paused = self._engine.get_flag("pause", self._paused)

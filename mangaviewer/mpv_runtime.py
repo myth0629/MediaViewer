@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -114,14 +115,90 @@ def is_mpv_installed() -> bool:
     return find_libmpv() is not None
 
 
-def remove_mpv_runtime() -> None:
+# ctypes 로 한 번 불러온 DLL 은 앱이 끝날 때까지 풀리지 않는다. Windows 는 불러온 DLL 을
+# 덮어쓰거나 지우지 못하게 막지만 이름 바꾸기는 허용하므로, 교체·삭제할 때는 옆으로 치워 두고
+# 다음 실행 때 지운다.
+_loaded_dlls: set[str] = set()
+_STALE_SUFFIXES = (".old", ".delete-pending")
+
+
+def is_mpv_dll_loaded() -> bool:
+    return os.path.normcase(str(mpv_dll_path())) in _loaded_dlls
+
+
+def _move_aside(p: Path, suffix: str) -> None:
+    """사용 중인 파일을 이름만 바꿔 치운다 (나중에 cleanup_stale_mpv_files 가 지움)."""
+    i = 0
+    while True:
+        dst = p.with_name(f"{p.name}{suffix}{i or ''}")
+        if not dst.exists():
+            break
+        i += 1
+    os.replace(p, dst)
+
+
+def cleanup_stale_mpv_files() -> None:
+    """이전 실행에서 치워 둔 DLL 을 지운다 (앱 시작 시 호출)."""
     d = mpv_dir()
-    if d.exists():
-        shutil.rmtree(d, ignore_errors=False)
+    if not d.is_dir():
+        return
+    for p in d.iterdir():
+        if any(s in p.name for s in _STALE_SUFFIXES):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def remove_mpv_runtime() -> bool:
+    """런타임을 지운다. 불러온 DLL 처럼 지금 못 지우는 파일이 남으면 False (다음 실행 때 정리)."""
+    d = mpv_dir()
+    if not d.exists():
+        return True
+    pending = False
+    for p in sorted(d.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+        try:
+            if p.is_dir():
+                p.rmdir()
+            else:
+                p.unlink()
+        except OSError:
+            if p.is_file():
+                try:
+                    _move_aside(p, ".delete-pending")
+                except OSError:
+                    pass
+                pending = True
+    try:
+        d.rmdir()
+    except OSError:
+        pending = pending or any(d.iterdir())
+    return not pending
+
+
+def _cpu_has_avx2() -> bool:
+    """x86-64-v3(AVX2) 빌드를 돌릴 수 있는지. 확인할 수 없으면 False (기본 빌드 사용)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        PF_AVX2_INSTRUCTIONS_AVAILABLE = 40
+        return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE))
+    except Exception:
+        return False
+
+
+def _looks_like_libmpv(path: Path) -> bool:
+    """DLL 을 불러오지 않고 libmpv 인지 가볍게 확인한다 (불러오면 앱이 끝날 때까지 잠김)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return data[:2] == b"MZ" and b"mpv_client_api_version" in data and b"mpv_create" in data
 
 
 # ── libmpv ctypes 바인딩 ───────────────────────────────────
 def _load_dll(dll_path: str):
+    _loaded_dlls.add(os.path.normcase(os.path.abspath(dll_path)))
     if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
         try:
             os.add_dll_directory(os.path.dirname(os.path.abspath(dll_path)))
@@ -370,6 +447,15 @@ class MpvEngine(QObject):
     def stop(self):
         self.command("stop")
 
+    def wait_idle(self, timeout: float = 2.0) -> bool:
+        """stop() 뒤 mpv 가 파일을 실제로 놓을 때까지(idle-active) 기다린다."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._closed or self.get_flag("idle-active", True):
+                return True
+            time.sleep(0.03)
+        return False
+
     def set_paused(self, paused: bool):
         self.set_flag("pause", paused)
 
@@ -556,8 +642,15 @@ def _find_mpv_release_asset() -> tuple[str, str, int]:
                        and "x86_64" in a["name"].lower()
                        and a["name"].lower().endswith(".7z")]
             if dev:
+                # v3 빌드는 AVX2 전용이라, AVX2 가 없는 CPU 에서 쓰면 영상을 여는 순간 앱 전체가 죽는다
                 v3 = [a for a in dev if "-v3-" in a["name"].lower()]
-                pick = v3[0] if v3 else dev[0]
+                base = [a for a in dev if "-v3-" not in a["name"].lower()]
+                if _cpu_has_avx2():
+                    pick = v3[0] if v3 else dev[0]
+                elif base:
+                    pick = base[0]
+                else:
+                    raise RuntimeError("이 CPU(AVX2 미지원)에서 쓸 수 있는 libmpv 빌드를 찾지 못했습니다.")
                 return pick["browser_download_url"], pick["name"], int(pick.get("size") or 0)
         except Exception as e:
             last_err = e
@@ -630,20 +723,29 @@ class MpvInstallWorker(QObject):
             if dll_src is None:
                 raise RuntimeError("압축 파일 안에서 libmpv-2.dll 을 찾지 못했습니다.")
 
+            if not _looks_like_libmpv(dll_src):
+                raise RuntimeError("받은 파일이 libmpv DLL 이 아닙니다.")
+
             dest = mpv_dll_path()
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp_dll = dest.with_suffix(".dll.tmp")
             shutil.copy2(dll_src, tmp_dll)
-            os.replace(tmp_dll, dest)
-
-            # DLL 로드 검증
-            lib = _load_dll(str(dest))
-            ver = lib.mpv_client_api_version()
-            major, minor = (ver >> 16) & 0xFFFF, ver & 0xFFFF
-            self.log.emit(f"설치 완료: {dest} (API v{major}.{minor}, {dest.stat().st_size / 1048576:.1f} MB)")
+            # 검증하려고 DLL 을 앱에 불러오면 그 파일이 앱이 끝날 때까지 잠겨서 재설치·삭제가 막힌다.
+            # 그래서 불러오지 않고 확인하고, 이미 쓰고 있는 DLL 은 이름을 바꿔 치운 뒤 교체한다.
+            needs_restart = is_mpv_dll_loaded()
+            try:
+                os.replace(tmp_dll, dest)
+            except OSError:
+                _move_aside(dest, ".old")
+                os.replace(tmp_dll, dest)
+                needs_restart = True
+            self.log.emit(f"설치 완료: {dest} ({dest.stat().st_size / 1048576:.1f} MB)")
 
             self.step.emit("libmpv 설치 완료!", 100)
-            self.finished.emit(True, f"libmpv 내장 플레이어 설치 완료 (API v{major}.{minor})")
+            msg = "libmpv 내장 플레이어 설치 완료"
+            if needs_restart:
+                msg += " · 새 버전은 앱을 다시 시작하면 적용돼요"
+            self.finished.emit(True, msg)
         except InterruptedError as e:
             self.finished.emit(False, str(e))
         except Exception as e:
@@ -748,6 +850,7 @@ class MpvInstallDialog(QDialog):
     def _on_finished(self, ok: bool, msg: str):
         self._worker = None
         self.close_btn.setText("닫기")
+        self.close_btn.setEnabled(True)   # 취소 후에도 닫기 버튼이 눌리도록
         self.status.setText(msg)
         if ok:
             self.progress.setRange(0, 100)

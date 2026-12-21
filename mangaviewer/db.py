@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from .config import data_dir
-from .sources import natural_key
+from .sources import is_under, natural_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS roots (
@@ -126,16 +126,54 @@ class Database:
     def roots(self) -> list[str]:
         return [r["path"] for r in self.conn.execute("SELECT path FROM roots ORDER BY path")]
 
-    def add_root(self, path: str):
-        self.conn.execute("INSERT OR IGNORE INTO roots(path) VALUES (?)", (os.path.normpath(path),))
-        self.conn.commit()
+    def add_root(self, path: str) -> str | None:
+        """폴더를 추가한다. 이미 등록된 폴더이거나 그 안에 있으면 추가하지 않고 그 폴더를 돌려준다.
+        새 폴더가 기존 폴더들을 품으면 기존 폴더를 새 폴더로 합친다 (기록은 그대로 유지)."""
+        return self._add_root_merged("roots", "comics", path)
 
     def remove_root(self, path: str):
-        ids = [r[0] for r in self.conn.execute("SELECT id FROM comics WHERE root=?", (path,))]
-        self.conn.execute("DELETE FROM roots WHERE path=?", (path,))
-        self.conn.execute("DELETE FROM comics WHERE root=?", (path,))
-        self._cleanup_refs("comic", ids)
+        self._remove_root_safe("roots", "comics", "comic", path)
+
+    # 같은 파일을 두 폴더가 함께 품으면 스캔마다 root 가 뒤바뀌고, 안쪽 폴더를 빼면
+    # 바깥 폴더에 남아 있는 권의 진행률·태그·북마크까지 지워졌다. 겹치는 폴더는 하나로 관리한다.
+    def _add_root_merged(self, roots_table: str, items_table: str, path: str) -> str | None:
+        path = os.path.normpath(path)
+        existing = [r[0] for r in self.conn.execute(f"SELECT path FROM {roots_table}")]
+        for r in existing:
+            if is_under(path, [r]):
+                return r
+        self.conn.execute(f"INSERT OR IGNORE INTO {roots_table}(path) VALUES (?)", (path,))
+        for inner in existing:
+            if is_under(inner, [path]):
+                self._reassign_root(items_table, inner, path)
+                self.conn.execute(f"DELETE FROM {roots_table} WHERE path=?", (inner,))
         self.conn.commit()
+        return None
+
+    def _remove_root_safe(self, roots_table: str, items_table: str, kind: str, path: str):
+        others = [r[0] for r in self.conn.execute(f"SELECT path FROM {roots_table} WHERE path<>?", (path,))]
+        outer = [r for r in others if is_under(path, [r])]
+        self.conn.execute(f"DELETE FROM {roots_table} WHERE path=?", (path,))
+        if outer:
+            # 바깥 폴더가 여전히 품고 있는 파일이므로 기록을 지우지 않고 바깥 폴더로 넘긴다
+            self._reassign_root(items_table, path, min(outer, key=len))
+        else:
+            ids = [r[0] for r in self.conn.execute(f"SELECT id FROM {items_table} WHERE root=?", (path,))]
+            self.conn.execute(f"DELETE FROM {items_table} WHERE root=?", (path,))
+            self._cleanup_refs(kind, ids)
+        self.conn.commit()
+
+    def _reassign_root(self, items_table: str, old_root: str, new_root: str):
+        rows = list(self.conn.execute(f"SELECT id, path FROM {items_table} WHERE root=?", (old_root,)))
+        for item_id, p in rows:
+            parent = os.path.dirname(p)
+            if items_table == "comics":
+                series = "" if os.path.normpath(parent) == os.path.normpath(new_root) else os.path.basename(parent)
+                self.conn.execute("UPDATE comics SET root=?, series=? WHERE id=?", (new_root, series, item_id))
+            else:
+                rel = os.path.relpath(parent, new_root)
+                folder = "" if rel == "." else rel.replace("\\", "/")
+                self.conn.execute("UPDATE videos SET root=?, folder=? WHERE id=?", (new_root, folder, item_id))
 
     # ── comics ─────────────────────────────────────────
     def scan_state_under(self, root: str) -> dict[str, tuple[float, str]]:
@@ -233,16 +271,11 @@ class Database:
     def video_roots(self) -> list[str]:
         return [r["path"] for r in self.conn.execute("SELECT path FROM video_roots ORDER BY path")]
 
-    def add_video_root(self, path: str):
-        self.conn.execute("INSERT OR IGNORE INTO video_roots(path) VALUES (?)", (os.path.normpath(path),))
-        self.conn.commit()
+    def add_video_root(self, path: str) -> str | None:
+        return self._add_root_merged("video_roots", "videos", path)
 
     def remove_video_root(self, path: str):
-        ids = [r[0] for r in self.conn.execute("SELECT id FROM videos WHERE root=?", (path,))]
-        self.conn.execute("DELETE FROM video_roots WHERE path=?", (path,))
-        self.conn.execute("DELETE FROM videos WHERE root=?", (path,))
-        self._cleanup_refs("video", ids)
-        self.conn.commit()
+        self._remove_root_safe("video_roots", "videos", "video", path)
 
     def video_mtimes_under(self, root: str) -> dict[str, float]:
         return {r["path"]: r["mtime"] for r in

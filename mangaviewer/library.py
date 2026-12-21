@@ -1582,7 +1582,10 @@ class LibraryWidget(QWidget):
     def add_folder(self):
         path = QFileDialog.getExistingDirectory(self, "만화가 들어 있는 폴더 선택")
         if path:
-            self.db.add_root(path)
+            covered = self.db.add_root(path)
+            if covered:
+                self.status_message.emit(f"이미 등록된 폴더 안에 있어요: {covered}")
+                return
             self.roots_changed.emit()
 
     def _fill_roots_menu(self):
@@ -1610,8 +1613,11 @@ class LibraryWidget(QWidget):
         for url in e.mimeData().urls():
             p = url.toLocalFile()
             if os.path.isdir(p):
-                self.db.add_root(p)
-                added = True
+                covered = self.db.add_root(p)
+                if covered:
+                    self.status_message.emit(f"이미 등록된 폴더 안에 있어요: {covered}")
+                else:
+                    added = True
         if added:
             self.roots_changed.emit()
 
