@@ -57,6 +57,7 @@ class PageWorker(QObject):
         self._upscaler = None
         self._fallback = LanczosUpscaler()
         self.max_upscale = 4.0
+        self.vsr_enhance_all = False
         self._thread = threading.Thread(target=self._loop, name="PageWorker", daemon=True)
         self._thread.start()
 
@@ -86,11 +87,13 @@ class PageWorker(QObject):
             self._jobs = [j for j in jobs if j != self._running]
             self._cond.notify()
 
-    def configure(self, backend: str, quality: str, strength: float, max_upscale: float):
+    def configure(self, backend: str, quality: str, strength: float, max_upscale: float,
+                  vsr_enhance_all: bool = False):
         with self._cond:
             self._config_done.clear()
             self._config_req = (backend, quality, strength)
             self.max_upscale = max_upscale
+            self.vsr_enhance_all = bool(vsr_enhance_all)
             self._cond.notify()
 
     def release_upscaler(self, timeout: float = 3.0):
@@ -112,10 +115,12 @@ class PageWorker(QObject):
                     self._cond.wait()
                 if self._stop:
                     break
-                config, self._config_req = self._config_req, None
-                open_req, self._open_req = self._open_req, None
-                job = None
-                if not config and not open_req and self._jobs:
+                config = open_req = job = None
+                if self._config_req:
+                    config, self._config_req = self._config_req, None
+                elif self._open_req:
+                    open_req, self._open_req = self._open_req, None
+                elif self._jobs:
                     job = self._jobs.pop(0)
                 self._running = job
                 token = self._token
@@ -208,6 +213,20 @@ class PageWorker(QObject):
                 traceback.print_exc()
                 out = self._fallback.upscale(img, w, h)
                 method = self._fallback.name
+        elif allow_up and self.vsr_enhance_all and getattr(self._upscaler, "supports_enhance", False):
+            # 축소/원본 크기에서도 VSR 노이즈 제거·선명화 적용 (표시 크기에 맞춘 뒤 1:1 보정)
+            src = resize_hq(img, w, h) if scale < 0.98 else img
+            if self._upscaler.supports(src):
+                try:
+                    out = self._upscaler.upscale(src, w, h)
+                    method = f"{self._upscaler.name} 보정"
+                except Exception:
+                    traceback.print_exc()
+                    out = src if src.size == (w, h) else resize_hq(img, w, h)
+                    method = "축소" if scale < 0.98 else ("원본" if scale <= 1.02 else "보간")
+            else:
+                out = src if src.size == (w, h) else resize_hq(img, w, h)
+                method = "축소" if scale < 0.98 else ("원본" if scale <= 1.02 else "보간")
         else:
             out = resize_hq(img, w, h)
             method = "축소" if scale < 0.98 else ("원본" if scale <= 1.02 else "보간")

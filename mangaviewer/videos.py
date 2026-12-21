@@ -681,7 +681,7 @@ class VideoLibraryWidget(QWidget):
         self.grid.setMouseTracking(True)
         self.grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.grid.verticalScrollBar().setSingleStep(30)
+        self.apply_scroll_speed()
         self.grid.setModel(self.proxy)
         self.grid.setModelColumn(C_TITLE)
         self.delegate = VideoDelegate(self.grid, self.model, self.toggle_favorite)
@@ -824,6 +824,10 @@ class VideoLibraryWidget(QWidget):
         self._apply_sort()
         self.set_view(self._view)
         self.update_player_label()
+
+    def apply_scroll_speed(self):
+        speed = max(0.5, min(5.0, float(getattr(self.s, "wheel_scroll_speed", 2.0))))
+        self.grid.verticalScrollBar().setSingleStep(max(20, round(38 * speed)))
 
     # ── 데이터 ─────────────────────────────────────
     def reload(self):

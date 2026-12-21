@@ -91,8 +91,8 @@ def _read_exact(stream, n):
     return bytes(buf)
 
 
-def _round8(v):
-    return max(8, round(v / 8) * 8)
+def _ceil8(v):
+    return max(8, ((v + 7) // 8) * 8)
 
 
 def main():
@@ -179,7 +179,8 @@ def main():
             try:
                 mode = "L" if is_gray else "RGB"
                 img = Image.frombytes(mode, (sw, sh), raw)
-                ow, oh = _round8(dw), _round8(dh)
+                ow = _ceil8(max(dw, sw))
+                oh = _ceil8(max(dh, sh))
                 ensure_effect(ow, oh)
                 arr = np.asarray(img.convert("RGB"))
                 with torch.cuda.device(device_index):
@@ -320,6 +321,8 @@ class VsrInstallWorker(QObject):
         try:
             uv = self._ensure_uv()
             env = os.environ.copy()
+            for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+                env.pop(k, None)
             env["UV_PYTHON_INSTALL_DIR"] = str(data_dir() / "uv_python")
             env["UV_CACHE_DIR"] = str(data_dir() / "uv_cache")
             env["UV_LINK_MODE"] = "copy"

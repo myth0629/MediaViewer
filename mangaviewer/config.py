@@ -37,6 +37,7 @@ class Settings:
     cover_alone: bool = True           # 양면 보기에서 첫 페이지(표지)는 단독
     webtoon_width: int = 900           # 웹툰 모드 기본 폭(논리 px)
     prefetch: int = 2                  # 앞으로 미리 읽을 화면 수
+    wheel_scroll_speed: float = 2.0    # 마우스 휠 스크롤 속도 배율 (0.5 ~ 5.0)
     slideshow_interval: float = 5.0    # 자동 넘김 간격(초)
     slideshow_next_volume: bool = True # 권이 끝나면 다음 권으로 이어서
     random_volume: bool = False        # 다음 권 넘길 때 랜덤으로 이동 (셔플)
@@ -44,6 +45,7 @@ class Settings:
 
     # 업스케일
     upscale_enabled: bool = True
+    vsr_enhance_all: bool = False      # 원본·축소 페이지에도 RTX VSR 화질 보정 적용
     upscale_backend: str = "auto"      # auto | vsr | lanczos
     vsr_quality: str = ""              # 비우면 자동 선택
     vsr_strength: float = 1.0

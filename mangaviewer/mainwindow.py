@@ -144,7 +144,8 @@ class MainWindow(QMainWindow):
         self.worker.status.connect(self._on_upscaler_status)
 
         self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
-                              self.settings.vsr_strength, self.settings.max_upscale)
+                              self.settings.vsr_strength, self.settings.max_upscale,
+                              self.settings.vsr_enhance_all)
         if self.settings.window_geometry:
             self.restoreGeometry(QByteArray.fromBase64(self.settings.window_geometry.encode()))
         self.library.reload()
@@ -458,10 +459,24 @@ class MainWindow(QMainWindow):
         self._settings_dlg = dlg
         try:
             if dlg.exec():
-                if dlg.apply(self.settings):
+                prev_up = (self.settings.upscale_enabled, self.settings.max_upscale,
+                           self.settings.vsr_enhance_all)
+                reconfig = dlg.apply(self.settings)
+                if reconfig:
                     self.upscale_status = "업스케일러 다시 준비 중…"
-                self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
-                                      self.settings.vsr_strength, self.settings.max_upscale)
+                    self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
+                                          self.settings.vsr_strength, self.settings.max_upscale,
+                                          self.settings.vsr_enhance_all)
+                elif prev_up != (self.settings.upscale_enabled, self.settings.max_upscale,
+                                 self.settings.vsr_enhance_all):
+                    self.worker.max_upscale = self.settings.max_upscale
+                    self.worker.vsr_enhance_all = self.settings.vsr_enhance_all
+                    self.reader._sync_controls()
+                    self.reader.on_upscaler_status(self.upscale_status)
+                else:
+                    self.reader._sync_controls()
+                self.library.apply_scroll_speed()
+                self.videos.apply_scroll_speed()
                 self.videos.update_player_label()
                 self.settings.save()
         finally:
@@ -483,7 +498,8 @@ class MainWindow(QMainWindow):
         if self._settings_dlg is not None:
             self._settings_dlg.refresh_vsr_state(self.upscale_status, [])
         self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
-                              self.settings.vsr_strength, self.settings.max_upscale)
+                              self.settings.vsr_strength, self.settings.max_upscale,
+                              self.settings.vsr_enhance_all)
 
     def _remove_vsr(self):
         from .vsr_runtime import remove_vsr_env
@@ -503,7 +519,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(parent, "삭제 실패", f"일부 파일을 삭제하지 못했습니다:\n{e}")
             return
         self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
-                              self.settings.vsr_strength, self.settings.max_upscale)
+                              self.settings.vsr_strength, self.settings.max_upscale,
+                              self.settings.vsr_enhance_all)
         self.statusBar().showMessage("RTX VSR 런타임을 삭제했습니다", 5000)
 
     def _check_updates_silently(self):

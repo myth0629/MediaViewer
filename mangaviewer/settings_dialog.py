@@ -29,6 +29,9 @@ class SettingsDialog(QDialog):
         self.enabled = QCheckBox("표시 크기보다 작은 페이지를 AI 로 업스케일")
         self.enabled.setChecked(s.upscale_enabled)
         f.addRow(self.enabled)
+        self.enhance_all = QCheckBox("원본·축소 페이지에도 RTX VSR 화질 보정 적용 (노이즈 제거·선명화)")
+        self.enhance_all.setChecked(s.vsr_enhance_all)
+        f.addRow(self.enhance_all)
         self.backend = QComboBox()
         for key, label in (("auto", "자동 (RTX VSR → 안 되면 Lanczos)"), ("vsr", "RTX VSR"),
                            ("lanczos", "Lanczos (GPU 없이)")):
@@ -79,6 +82,10 @@ class SettingsDialog(QDialog):
         self.prefetch = QSpinBox(minimum=0, maximum=6, value=s.prefetch)
         self.prefetch.setSuffix(" 화면")
         g.addRow("미리 읽기", self.prefetch)
+        self.scroll_speed = QDoubleSpinBox(minimum=0.5, maximum=5.0, singleStep=0.5, value=s.wheel_scroll_speed)
+        self.scroll_speed.setSuffix(" 배")
+        self.scroll_speed.setToolTip("리더 휠 넘김·스크롤과 서재 그리드 스크롤 감도 (기본 2.0배)")
+        g.addRow("휠 스크롤 감도", self.scroll_speed)
 
         vd = QGroupBox("영상")
         h = QFormLayout(vd)
@@ -158,6 +165,7 @@ class SettingsDialog(QDialog):
         """설정을 반영하고, 업스케일러를 다시 만들어야 하면 True."""
         before = (s.upscale_backend, s.vsr_quality, s.vsr_strength)
         s.upscale_enabled = self.enabled.isChecked()
+        s.vsr_enhance_all = self.enhance_all.isChecked()
         s.upscale_backend = self.backend.currentData()
         s.vsr_quality = self.quality.currentData()
         s.vsr_strength = self.strength.value()
@@ -166,6 +174,7 @@ class SettingsDialog(QDialog):
         s.pin_reader_bars = self.pin_bars.isChecked()
         s.webtoon_width = self.webtoon_w.value()
         s.prefetch = self.prefetch.value()
+        s.wheel_scroll_speed = self.scroll_speed.value()
         s.video_player = self.player.text().strip().strip('"')
         s.check_updates_on_start = self.check_updates.isChecked()
         return before != (s.upscale_backend, s.vsr_quality, s.vsr_strength)

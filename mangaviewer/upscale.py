@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -40,16 +41,17 @@ class LanczosUpscaler:
         pass
 
 
-def _round8(v: int) -> int:
-    return max(8, round(v / 8) * 8)
+def _ceil8(v: int) -> int:
+    return max(8, ((v + 7) // 8) * 8)
 
 
 class VsrUpscaler:
     """RTX VSR. 반드시 생성한 스레드에서만 호출할 것 (CUDA 컨텍스트)."""
 
     name = "RTX VSR"
-    # 모델 입력 해상도 제한 (가로 기준 640x360 ~ 3840x2160). 세로 원고는 축을 바꿔 판정.
-    MIN_LONG, MIN_SIDE, MAX_LONG, MAX_SHORT = 640, 360, 3840, 2160
+    supports_enhance = True
+    # 저해상도 스캔(예: 560x420)도 VSR 을 적용하고, 초장축 웹툰 등 VRAM 과부하만 방지.
+    MIN_SIDE, MAX_LONG, MAX_SHORT = 32, 4608, 4096
 
     def __init__(self, quality: str = "", strength: float = 1.0):
         import torch  # noqa: F401  (없으면 ImportError → 대체 경로)
@@ -84,8 +86,9 @@ class VsrUpscaler:
 
     def supports(self, img: Image.Image) -> bool:
         long_side, short_side = max(img.size), min(img.size)
-        return (self.MIN_LONG <= long_side <= self.MAX_LONG
-                and self.MIN_SIDE <= short_side <= self.MAX_SHORT)
+        return (short_side >= self.MIN_SIDE
+                and long_side <= self.MAX_LONG
+                and short_side <= self.MAX_SHORT)
 
     def _ensure(self, w: int, h: int):
         if self._size == (w, h) and self._effect is not None:
@@ -106,7 +109,9 @@ class VsrUpscaler:
 
     def upscale(self, img: Image.Image, w: int, h: int) -> Image.Image:
         torch = self.torch
-        ow, oh = _round8(w), _round8(h)
+        # nvvfx 는 출력 >= 입력 이어야 하므로 8의 배수 올림으로 항상 입력 이상을 보장
+        ow = _ceil8(max(w, img.width))
+        oh = _ceil8(max(h, img.height))
         self._ensure(ow, oh)
         src_mode = img.mode
         import numpy as np
@@ -151,15 +156,20 @@ class RemoteVsrUpscaler:
     """전용 vsr_env 백그라운드 프로세스로 RTX VSR 실행 (PyInstaller exe 에서도 동작)."""
 
     name = "RTX VSR"
-    MIN_LONG, MIN_SIDE, MAX_LONG, MAX_SHORT = 640, 360, 3840, 2160
+    supports_enhance = True
+    MIN_SIDE, MAX_LONG, MAX_SHORT = 32, 4608, 4096
 
     def __init__(self, python_exe: str, helper_script: str, quality: str = "", strength: float = 1.0):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        env = os.environ.copy()
+        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+            env.pop(k, None)
         self._proc = subprocess.Popen(
             [python_exe, "-u", helper_script, quality or "", str(float(strength))],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=env,
             creationflags=flags,
         )
         assert self._proc.stdout is not None and self._proc.stdin is not None
@@ -182,8 +192,9 @@ class RemoteVsrUpscaler:
 
     def supports(self, img: Image.Image) -> bool:
         long_side, short_side = max(img.size), min(img.size)
-        return (self.MIN_LONG <= long_side <= self.MAX_LONG
-                and self.MIN_SIDE <= short_side <= self.MAX_SHORT)
+        return (short_side >= self.MIN_SIDE
+                and long_side <= self.MAX_LONG
+                and short_side <= self.MAX_SHORT)
 
     def upscale(self, img: Image.Image, w: int, h: int) -> Image.Image:
         if self._proc.poll() is not None:

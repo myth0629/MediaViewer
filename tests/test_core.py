@@ -295,6 +295,12 @@ def test_remote_vsr_protocol(tmp_path):
     up = RemoteVsrUpscaler(sys.executable, str(mock_helper), "HIGH", 1.0)
     try:
         assert up.gpu_name == "Mock RTX" and up.quality == "HIGH" and up.qualities == ["HIGH"]
+        # 저해상도(560x420 등)와 고해상도 세로 원고(2400x3400)는 지원, 극단 크기만 제외
+        assert up.supports(Image.new("RGB", (560, 420)))
+        assert up.supports(Image.new("RGB", (320, 240)))
+        assert up.supports(Image.new("RGB", (2400, 3400)))
+        assert not up.supports(Image.new("RGB", (16, 16)))
+        assert not up.supports(Image.new("RGB", (800, 12000)))
         rgb_out = up.upscale(Image.new("RGB", (64, 48), (10, 20, 30)), 128, 96)
         assert rgb_out.mode == "RGB" and rgb_out.size == (128, 96)
         gray_out = up.upscale(Image.new("L", (64, 48), 120), 128, 96)

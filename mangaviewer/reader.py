@@ -155,7 +155,9 @@ class ReaderWidget(QWidget):
         self.rects: list[tuple[int, QRectF]] = []
         self.tops: list[float] = []          # 웹툰 모드 페이지 시작 y
         self._pending_volume: tuple[int, float] | None = None
-        self._last_flip = 0.0
+        self._edge_guard_until = 0.0
+        self._wheel_accum = 0.0
+        self._wheel_last = 0.0
         self._fullscreen = False
         self.upscale_status = ""
 
@@ -228,7 +230,7 @@ class ReaderWidget(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet("QScrollArea { background: #0b0c0f; }")
-        self.scroll.verticalScrollBar().setSingleStep(40)
+        self.scroll.verticalScrollBar().setSingleStep(80)
         self.scroll.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.scroll.horizontalScrollBar().valueChanged.connect(lambda _: self.schedule())
         self.scroll.viewport().installEventFilter(self)
@@ -589,7 +591,8 @@ class ReaderWidget(QWidget):
             if key in self.rendered or key in seen or tw < 8 or th < 8:
                 continue
             sw = self._size(idx)[0]
-            if self.sizes[idx][0] > 0 and abs(tw / sw - 1) <= 0.02:
+            if (self.sizes[idx][0] > 0 and abs(tw / sw - 1) <= 0.02
+                    and not (allow and self.s.vsr_enhance_all)):
                 continue   # 원본 크기 그대로 그리면 됨
             seen.add(key)
             jobs.append(("render", idx, tw, th, allow))
@@ -611,7 +614,7 @@ class ReaderWidget(QWidget):
         scale = tw / sw if sw else 1
         if hit:
             text = f"{hit[1]}  ×{scale:.2f}"
-        elif abs(scale - 1) <= 0.02:
+        elif abs(scale - 1) <= 0.02 and not (self.s.upscale_enabled and self.s.vsr_enhance_all):
             text = "원본  ×1.00"
         else:
             text = f"처리 중…  ×{scale:.2f}"
@@ -824,21 +827,64 @@ class ReaderWidget(QWidget):
     # ── 입력 ────────────────────────────────────────
     def handle_wheel(self, e) -> bool:
         dy = e.angleDelta().y()
+        if dy == 0:
+            return False
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.set_zoom(self.zoom * (1.1 if dy > 0 else 1 / 1.1))
             return True
-        if self.s.page_mode == "webtoon" or dy == 0:
-            return False   # 기본 스크롤
+
+        speed = max(0.5, min(5.0, float(getattr(self.s, "wheel_scroll_speed", 2.0))))
         vb = self.scroll.verticalScrollBar()
         now = time.time()
-        at_edge = vb.maximum() == 0 or (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0)
+
+        # 웹툰 모드: 배율에 비례한 빠른 픽셀 스크롤
+        if self.s.page_mode == "webtoon":
+            step_px = round((dy / 120.0) * 140.0 * speed)
+            if step_px == 0:
+                step_px = 1 if dy > 0 else -1
+            if (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0):
+                if now >= self._edge_guard_until:
+                    self._edge_guard_until = now + 0.25
+                    (self.next_page if dy < 0 else self.prev_page)()
+                return True
+            vb.setValue(max(0, min(vb.maximum(), vb.value() - step_px)))
+            self._edge_guard_until = now + 0.22
+            return True
+
+        # 단면·양면 모드: 화면에 다 들어오면 지연 없이 휠 한 칸당 즉시 넘김
+        if vb.maximum() == 0:
+            if now - self._wheel_last > 0.35 or (self._wheel_accum * dy < 0):
+                self._wheel_accum = 0.0
+            self._wheel_last = now
+            self._wheel_accum += dy
+            # 감도(speed)에 따라 빠르게 넘길 수 있되 최소 한 칸(120)당 1페이지 보장
+            threshold = max(40.0, 120.0 / max(1.0, speed * 0.5))
+            steps = int(abs(self._wheel_accum) // threshold)
+            if steps > 0:
+                forward = self._wheel_accum < 0
+                self._wheel_accum -= (-steps if forward else steps) * threshold
+                for _ in range(steps):
+                    was_pending = self._pending_volume
+                    (self.next_page if forward else self.prev_page)()
+                    # 권 끝에 닿아 안내 토스트가 막 떴다면 같은 휠 굴림으로 다음 권까지 넘기지 않음
+                    if self._pending_volume and self._pending_volume != was_pending:
+                        self._wheel_accum = 0.0
+                        break
+            return True
+
+        # 확대/폭 맞춤 상태: 먼저 페이지 내부 스크롤, 끝에 닿았을 때만 잠깐 멈춘 뒤 넘김
+        at_edge = (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0)
         if at_edge:
-            if now - self._last_flip > 0.25:
-                self._last_flip = now
+            if now >= self._edge_guard_until:
+                self._edge_guard_until = now + 0.08
                 (self.next_page if dy < 0 else self.prev_page)()
             return True
-        self._last_flip = now   # 스크롤하다 끝에 닿은 직후 바로 넘어가지 않도록
-        return False
+        step_px = round((dy / 120.0) * 140.0 * speed)
+        if step_px == 0:
+            step_px = 1 if dy > 0 else -1
+        vb.setValue(max(0, min(vb.maximum(), vb.value() - step_px)))
+        self._edge_guard_until = now + 0.22   # 스크롤하다 끝에 닿은 직후 바로 넘어가지 않도록
+        return True
 
     def keyPressEvent(self, e):
         k = e.key()
