@@ -48,6 +48,85 @@ def is_vsr_env_installed() -> bool:
     return vsr_python().is_file()
 
 
+def _resolve_junctions(path: Path) -> Path:
+    """디렉터리 junction/심볼릭 링크를 경로를 통과하지 않고(os.readlink) 실제 폴더로 바꾼다."""
+    for _ in range(8):
+        try:
+            target = os.readlink(path)
+        except (OSError, ValueError, NotImplementedError):
+            break
+        if target.startswith("\\\\?\\UNC\\"):
+            target = "\\\\" + target[8:]
+        elif target.startswith("\\\\?\\"):
+            target = target[4:]
+        nxt = Path(target)
+        path = nxt if nxt.is_absolute() else path.parent / nxt
+    return path
+
+
+def _venv_home() -> Path | None:
+    try:
+        text = (vsr_env_dir() / "pyvenv.cfg").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key.strip().lower() == "home" and val.strip():
+            return Path(val.strip())
+    return None
+
+
+def vsr_launch() -> tuple[str, dict[str, str]]:
+    """VSR 도우미를 띄울 인터프리터 경로와 추가 환경변수.
+
+    uv 는 관리형 Python 을 cpython-3.12-… → cpython-3.12.16-… junction 으로 가리키고,
+    vsr_env\\Scripts\\python.exe(uv 트램펄린)에도 그 junction 경로가 박혀 있다.
+    앱 업데이트 직후처럼 설치 프로그램(Inno Setup)이 다시 띄운 앱은 RedirectionGuard 를 물려받아
+    사용자가 만든 junction 을 통과하지 못하므로(ERROR_UNTRUSTED_MOUNT_POINT, 448) 트램펄린이 실패하고
+    VSR 이 꺼진다. 그래서 Windows 에서는 junction 을 풀어 둔 실제 python.exe 를 직접 띄우고,
+    트램펄린과 똑같이 __PYVENV_LAUNCHER__ 로 venv(vsr_env) 를 쓰게 한다.
+    """
+    venv_py = vsr_python()
+    if sys.platform == "win32":
+        home = _venv_home()
+        if home is not None:
+            base = _resolve_junctions(home) / "python.exe"
+            if base.is_file():
+                return str(base), {"__PYVENV_LAUNCHER__": str(venv_py)}
+    return str(venv_py), {}
+
+
+def fix_vsr_env_home() -> bool:
+    """pyvenv.cfg 의 home 이 junction 이면 실제 폴더 경로로 고친다 (고쳤으면 True).
+
+    home 이 junction 이면 RedirectionGuard 가 걸린 프로세스에서 표준 라이브러리를 찾지 못한다 (vsr_launch 참고).
+    """
+    if sys.platform != "win32":
+        return False
+    cfg = vsr_env_dir() / "pyvenv.cfg"
+    try:
+        text = cfg.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = text.splitlines(keepends=True)
+    changed = False
+    for i, line in enumerate(lines):
+        key, sep, val = line.partition("=")
+        if not sep or key.strip().lower() != "home":
+            continue
+        home = Path(val.strip())
+        real = _resolve_junctions(home)
+        if real != home and (real / "python.exe").is_file():
+            nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            lines[i] = f"{key.rstrip()} = {real}{nl}"
+            changed = True
+    if changed:
+        tmp = cfg.with_suffix(".cfg.tmp")
+        tmp.write_text("".join(lines), encoding="utf-8")
+        os.replace(tmp, cfg)
+    return changed
+
+
 def detect_nvidia_gpu() -> str:
     """nvidia-smi 로 NVIDIA GPU 이름을 감지 (없으면 빈 문자열)."""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -334,6 +413,7 @@ class VsrInstallWorker(QObject):
                  "--clear", str(vsr_env_dir())],
                 env,
             )
+            fix_vsr_env_home()
 
             py = vsr_python()
             self.step.emit("3/4 · PyTorch (CUDA 12.8) 다운로드 및 설치 중… (약 2.5GB)", -1)
@@ -357,11 +437,13 @@ class VsrInstallWorker(QObject):
 
             ensure_helper_script()
             self.log.emit("설치된 CUDA / RTX VSR 동작을 검증합니다…")
+            # 실제 VSR 도우미와 같은 방식(vsr_launch)으로 띄워 검증한다
+            check_py, extra_env = vsr_launch()
             self._run_cmd(
-                [str(py), "-c",
+                [check_py, "-c",
                  "import torch, nvvfx; assert torch.cuda.is_available(), 'CUDA unavailable'; "
                  "print('GPU:', torch.cuda.get_device_name(0))"],
-                env,
+                {**env, **extra_env},
             )
 
             # 설치가 끝난 다운로드 캐시는 정리해 디스크 공간(~2.5GB)을 절약

@@ -159,11 +159,13 @@ class RemoteVsrUpscaler:
     supports_enhance = True
     MIN_SIDE, MAX_LONG, MAX_SHORT = 32, 4608, 4096
 
-    def __init__(self, python_exe: str, helper_script: str, quality: str = "", strength: float = 1.0):
+    def __init__(self, python_exe: str, helper_script: str, quality: str = "", strength: float = 1.0,
+                 extra_env: dict[str, str] | None = None):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         env = os.environ.copy()
-        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
             env.pop(k, None)
+        env.update(extra_env or {})
         self._proc = subprocess.Popen(
             [python_exe, "-u", helper_script, quality or "", str(float(strength))],
             stdin=subprocess.PIPE,
@@ -254,11 +256,17 @@ def create_upscaler(backend: str, quality: str = "", strength: float = 1.0):
             return LanczosUpscaler(), f"VSR 사용 불가({reason}) → Lanczos 로 대체", []
 
         # 2) 앱 내 자동 설치된 전용 vsr_env (%APPDATA%\MangaViewer\vsr_env) 사용
-        from .vsr_runtime import ensure_helper_script, is_vsr_env_installed, vsr_python
+        from .vsr_runtime import (ensure_helper_script, fix_vsr_env_home, is_vsr_env_installed,
+                                  vsr_launch)
         if is_vsr_env_installed():
             try:
+                fix_vsr_env_home()  # 이미 설치된 환경도 junction 경로를 실제 경로로 바꿔 둔다
+            except OSError:
+                pass
+            try:
                 helper = ensure_helper_script()
-                vsr = RemoteVsrUpscaler(str(vsr_python()), str(helper), quality, strength)
+                python_exe, extra_env = vsr_launch()
+                vsr = RemoteVsrUpscaler(python_exe, str(helper), quality, strength, extra_env)
                 return vsr, f"RTX VSR 사용 중 · {vsr.gpu_name} · {vsr.quality}", vsr.qualities
             except Exception as e:
                 reason = str(e) or e.__class__.__name__

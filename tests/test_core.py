@@ -375,3 +375,43 @@ def test_multitier_duplicates(tmp_path):
     v_groups = find_video_duplicates_detailed(videos)
     assert len(v_groups) == 1 and v_groups[0].reason == "visual"
     assert sorted(x["id"] for x in v_groups[0].items) == [10, 11]
+
+
+def test_fix_vsr_env_home_resolves_junction(tmp_path, monkeypatch):
+    """업데이트 직후 RedirectionGuard 로 junction 을 못 지나가도 VSR 이 뜨도록 home 을 실제 경로로 바꾼다."""
+    import sys
+
+    import pytest
+
+    if sys.platform != "win32":
+        pytest.skip("Windows junction 전용")
+    import _winapi
+
+    from mangaviewer import vsr_runtime
+
+    monkeypatch.setattr(vsr_runtime, "data_dir", lambda: tmp_path)
+    real = tmp_path / "uv_python" / "cpython-3.12.16-windows-x86_64-none"
+    real.mkdir(parents=True)
+    (real / "python.exe").write_bytes(b"")
+    link = tmp_path / "uv_python" / "cpython-3.12-windows-x86_64-none"
+    _winapi.CreateJunction(str(real), str(link))
+    env = tmp_path / "vsr_env"
+    env.mkdir()
+    cfg = env / "pyvenv.cfg"
+    cfg.write_text(f"home = {link}\nimplementation = CPython\nversion_info = 3.12\n", encoding="utf-8")
+
+    assert vsr_runtime.fix_vsr_env_home() is True
+    text = cfg.read_text(encoding="utf-8")
+    assert f"home = {real}\n" in text
+    assert "implementation = CPython\nversion_info = 3.12\n" in text
+    assert vsr_runtime.fix_vsr_env_home() is False  # 이미 실제 경로면 그대로
+
+    # 트램펄린(junction 경로가 박힘) 대신 실제 python.exe 를 venv 런처 환경변수와 함께 띄운다
+    cfg.write_text(f"home = {link}\n", encoding="utf-8")
+    exe, extra = vsr_runtime.vsr_launch()
+    assert exe == str(real / "python.exe")
+    assert extra == {"__PYVENV_LAUNCHER__": str(env / "Scripts" / "python.exe")}
+
+    # home 을 읽을 수 없으면 기존 트램펄린으로 되돌아간다
+    cfg.unlink()
+    assert vsr_runtime.vsr_launch() == (str(env / "Scripts" / "python.exe"), {})

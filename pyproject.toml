@@ -1,6 +1,6 @@
 [project]
 name = "mangaviewer"
-version = "0.7.0"
+version = "0.7.1"
 description = "RTX VSR 업스케일을 지원하는 만화·영상 라이브러리 뷰어 (PySide6)"
 readme = "README.md"
 license = { text = "MIT" }

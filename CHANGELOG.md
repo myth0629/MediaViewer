@@ -1,5 +1,12 @@
 # 변경 이력 (Changelog)
 
+## v0.7.1
+
+### 버그 수정
+- **업데이트 직후 RTX VSR 사용 불가 수정**: 앱 내 업데이트 후 설치 프로그램이 다시 띄운 앱에서는 Windows RedirectionGuard 때문에 VSR 전용 런타임(`vsr_env`)이 가리키는 Python 폴더 연결(junction)을 지나가지 못해 VSR 이 꺼지고 Lanczos 로 대체되던 문제를 수정했습니다. 이제 연결을 풀어 둔 실제 Python 경로로 VSR 을 실행하며, 이미 설치된 VSR 환경도 다음 실행 때 자동으로 바로잡힙니다.
+
+---
+
 ## v0.7.0
 
 ### UI/UX 개선
