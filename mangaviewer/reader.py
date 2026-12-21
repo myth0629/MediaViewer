@@ -452,6 +452,12 @@ class ReaderWidget(QWidget):
         self.thumb_panel.release()
         self.canvas.setFixedSize(1, 1)
 
+    def wait_released(self, timeout: float = 2.0) -> bool:
+        """release() 뒤 zip 핸들(본문·미리보기 사이드바)이 실제로 닫힐 때까지 기다린다.
+        Windows 는 열린 파일을 휴지통으로 보내지 못하므로 삭제 전에 호출한다."""
+        ok = self.worker.wait_closed(timeout)
+        return self.thumb_panel.wait_closed(timeout) and ok
+
     def shutdown(self):
         self.thumb_panel.shutdown()
 

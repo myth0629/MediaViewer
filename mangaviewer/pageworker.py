@@ -48,6 +48,8 @@ class PageWorker(QObject):
         self._open_req: tuple | None = None
         self._config_req: tuple | None = None
         self._config_done = threading.Event()
+        self._source_closed = threading.Event()   # 열린 권(zip 핸들)이 없을 때 set
+        self._source_closed.set()
         self._stop = False
         self._running = None
         self._token = 0
@@ -71,12 +73,18 @@ class PageWorker(QObject):
             return self._token
 
     def close(self):
-        """현재 권을 닫는다 (zip 핸들, 디코딩 캐시 해제)."""
+        """현재 권을 닫는다 (zip 핸들, 디코딩 캐시 해제). 실제 닫기는 작업자 스레드에서 한다."""
         with self._cond:
             self._token += 1
             self._open_req = (self._token, None, 0)
             self._jobs = []
+            if self._source is not None:
+                self._source_closed.clear()
             self._cond.notify()
+
+    def wait_closed(self, timeout: float = 2.0) -> bool:
+        """close() 뒤 zip 핸들이 실제로 닫힐 때까지 기다린다 (파일 삭제 전에 호출)."""
+        return self._source_closed.wait(timeout)
 
     def set_jobs(self, token: int, jobs: list[tuple]):
         """대기 중인 작업을 통째로 교체 (앞쪽이 우선)."""
@@ -157,12 +165,14 @@ class PageWorker(QObject):
         if self._source:
             self._source.close()
             self._source = None
+        self._source_closed.set()
         self._cache.clear()
         self._cache_bytes = 0
         if path is None:   # close() 요청
             return
         try:
             self._source = open_source(path)
+            self._source_closed.clear()
         except Exception as e:
             self.failed.emit(token, str(e))
             return

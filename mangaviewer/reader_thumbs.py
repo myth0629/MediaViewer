@@ -36,6 +36,8 @@ class _ThumbWorker(QObject):
         self._source_path: str | None = None
         self._queue: list[tuple[int, int]] = []
         self._queued: set[tuple[int, int]] = set()
+        self._source_closed = threading.Event()   # 열린 권(zip 핸들)이 없을 때 set
+        self._source_closed.set()
         self._thread = threading.Thread(target=self._loop, name="PageThumbLoader", daemon=True)
         self._thread.start()
 
@@ -47,6 +49,10 @@ class _ThumbWorker(QObject):
             self._queued.clear()
             self._cond.notify()
             return self._token
+
+    def wait_closed(self, timeout: float = 2.0) -> bool:
+        """reset(None) 뒤 zip 핸들이 실제로 닫힐 때까지 기다린다 (파일 삭제 전에 호출)."""
+        return self._source_closed.wait(timeout)
 
     def request(self, token: int, page: int):
         with self._cond:
@@ -79,6 +85,7 @@ class _ThumbWorker(QObject):
                 pass
             self._source = None
             self._source_path = None
+        self._source_closed.set()
 
     def _loop(self):
         while True:
@@ -101,6 +108,7 @@ class _ThumbWorker(QObject):
                     self._close_source()
                     self._source = open_source(path)
                     self._source_path = path
+                    self._source_closed.clear()
                 if self._source is None or not (0 <= page < len(self._source)):
                     continue
                 raw = self._source.read(page)
@@ -357,6 +365,9 @@ class PageThumbSidebar(QFrame):
         self._token = self.worker.reset(None)
         self.model.reset_count(0)
         self.head_lbl.setText("페이지")
+
+    def wait_closed(self, timeout: float = 2.0) -> bool:
+        return self.worker.wait_closed(timeout)
 
     def shutdown(self):
         self.worker.shutdown()

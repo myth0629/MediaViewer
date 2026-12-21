@@ -129,6 +129,40 @@ def _compact_title(text: str) -> str:
     return compact if len(compact) >= 2 else _NON_WORD_RE.sub("", s)
 
 
+# 화질·코덱·용량 같은 숫자는 화·권 번호가 아니므로 번호 비교에서 뺀다
+_NUM_NOISE_RE = re.compile(
+    r"(?<!\d)\d{3,4}[pi](?![a-z0-9])"
+    r"|(?<![\d.])\d+(?:\.\d+)?\s*(?:bit|fps|k|kbps|mbps|mb|gb|hz|ch)(?![a-z])"
+    r"|(?<![a-z0-9])[xh]\.?26[45](?!\d)"
+    r"|(?<![0-9a-z])[0-9a-f]{8}(?![0-9a-z])",
+    re.IGNORECASE,
+)
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _title_numbers(text: str) -> frozenset[float]:
+    """제목에 들어 있는 화·권·연도 번호 집합 ("[Group] Show [01][1080p]" -> {1})."""
+    s = unicodedata.normalize("NFKC", text or "").casefold()
+    s = _NUM_NOISE_RE.sub(" ", s)
+    return frozenset(float(m) for m in _NUM_RE.findall(s))
+
+
+def _comic_numbers(c: dict) -> frozenset[float]:
+    vol = c.get("volume")
+    if vol is not None:
+        try:
+            return frozenset({float(vol)})
+        except (TypeError, ValueError):
+            pass
+    return _title_numbers(c.get("title") or "")
+
+
+def _numbers_conflict(a: frozenset[float], b: frozenset[float]) -> bool:
+    """서로 상대에게 없는 번호를 갖고 있으면 다른 화·권으로 본다.
+    ({1} vs {2} -> 충돌, {1, 2020} vs {1} -> 충돌 아님: 연도만 붙은 같은 권)"""
+    return bool(a - b) and bool(b - a)
+
+
 def _norm_author(text: str) -> str:
     return _NON_WORD_RE.sub("", unicodedata.normalize("NFKC", text or "").casefold())
 
@@ -241,14 +275,17 @@ class _UnionFind:
 
     def union(self, a: int, b: int, reason: str):
         ra, rb = self.find(a), self.find(b)
-        best = reason
+        if ra == rb:
+            return   # 이미 같은 그룹이면 근거를 바꾸지 않는다
+        # 그룹 표시는 가장 약한 근거로 한다. A·B 가 완전 동일이고 C 는 제목만 비슷하면
+        # 그룹 전체가 "완전 동일"로 보이면 안 되기 때문 (자동 선택이 C 를 지울 수 있음)
+        weakest = reason
         for r in (ra, rb):
             prev = self.reason.get(r)
-            if prev and REASON_ORDER[prev] < REASON_ORDER[best]:
-                best = prev
-        if ra != rb:
-            self.parent[rb] = ra
-        self.reason[ra] = best
+            if prev and REASON_ORDER[prev] > REASON_ORDER[weakest]:
+                weakest = prev
+        self.parent[rb] = ra
+        self.reason[ra] = weakest
 
 
 def _pages_close(p1: int, p2: int) -> bool:
@@ -345,6 +382,9 @@ def find_comic_duplicates_detailed(
                 checked_pairs.add(pair)
                 if not _pages_close(pc, opc):
                     continue
+                # 같은 템플릿 표지라도 권·화 번호가 다르면 다른 책이다
+                if _numbers_conflict(_comic_numbers(comics[idx]), _comic_numbers(comics[oidx])):
+                    continue
                 dh_dist = _hamming(hh, ohh)
                 if dh_dist <= 5:
                     dv_dist = _hamming(vh, ovh)
@@ -375,14 +415,19 @@ def find_comic_duplicates_detailed(
         for idxs in title_buckets.values():
             if len(idxs) < 2:
                 continue
+            authors = {i: _norm_author(comics[i].get("author") or "") for i in idxs}
+            # 작가가 둘 이상 섞인 제목이면 작가 미상 권이 양쪽을 이어 붙이지 않도록 한다
+            mixed = len({a for a in authors.values() if a}) > 1
             for pos_a in range(len(idxs)):
                 ia = idxs[pos_a]
-                aa = _norm_author(comics[ia].get("author") or "")
+                aa = authors[ia]
                 for pos_b in range(pos_a + 1, len(idxs)):
                     ib = idxs[pos_b]
-                    ab = _norm_author(comics[ib].get("author") or "")
+                    ab = authors[ib]
                     # 둘 다 작가 정보가 있고 서로 다르면 동명 이작으로 보고 묶지 않음
                     if aa and ab and aa != ab:
+                        continue
+                    if mixed and not (aa and ab):
                         continue
                     uf.union(ia, ib, "title")
 
@@ -495,6 +540,9 @@ def find_video_duplicates_detailed(
                 db_, ib, hb, vb = entries[b]
                 if db_ - da > 2.0:
                     break
+                # 같은 오프닝 장면이라도 화 번호가 다르면 다른 영상이다
+                if _numbers_conflict(_title_numbers(videos[ia]["title"]), _title_numbers(videos[ib]["title"])):
+                    continue
                 dh_dist = _hamming(ha, hb)
                 if dh_dist <= 6:
                     dv_dist = _hamming(va, vb)
@@ -517,16 +565,26 @@ def find_video_duplicates_detailed(
         for idxs in title_buckets.values():
             if len(idxs) < 2:
                 continue
+            durs = {i: float(videos[i].get("duration") or 0.0) for i in idxs}
+
+            def _dur_ok(da: float, db_: float) -> bool:
+                return abs(da - db_) <= max(5.0, min(da, db_) * 0.15)
+
+            known = [d for d in durs.values() if d > 0]
+            # 길이가 서로 맞지 않는 영상이 섞여 있으면 길이 미상 영상이 양쪽을 이어 붙이지 않도록 한다
+            mixed = any(not _dur_ok(known[x], known[y])
+                        for x in range(len(known)) for y in range(x + 1, len(known)))
             for pa in range(len(idxs)):
                 ia = idxs[pa]
-                da = float(videos[ia].get("duration") or 0.0)
+                da = durs[ia]
                 for pb in range(pa + 1, len(idxs)):
                     ib = idxs[pb]
-                    db_ = float(videos[ib].get("duration") or 0.0)
+                    db_ = durs[ib]
                     if da > 0 and db_ > 0:
-                        tol = max(5.0, min(da, db_) * 0.15)
-                        if abs(da - db_) > tol:
+                        if not _dur_ok(da, db_):
                             continue
+                    elif mixed:
+                        continue
                     uf.union(ia, ib, "title")
 
     grouped: dict[int, list[int]] = {}
