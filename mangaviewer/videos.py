@@ -426,13 +426,11 @@ class VideoDelegate(QStyledItemDelegate):
             p.setPen(theme.ACCENT if scrubbing else QColor("#f2f4f8"))
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge_txt)
         if v["play_count"]:
-            p.setFont(self.f_badge)
-            br = QRect(t.left() + 7, t.top() + 7, 42, 20)
-            p.setPen(QPen(QColor(255, 255, 255, 24), 1))
-            p.setBrush(QColor(14, 16, 20, 205))
-            p.drawRoundedRect(br, 5, 5)
-            p.setPen(QColor("#e8edf5"))
-            p.drawText(br, Qt.AlignmentFlag.AlignCenter, "✓ 봄")
+            er = QRectF(t.left() + 6, t.top() + 6, 26, 26)
+            p.setPen(QPen(QColor(255, 255, 255, 26), 1))
+            p.setBrush(QColor(12, 14, 18, 175))
+            p.drawEllipse(er)
+            icons.draw_eye(p, er, QColor(232, 237, 245, 215))
         p.setClipping(False)
 
         p.setBrush(Qt.BrushStyle.NoBrush)

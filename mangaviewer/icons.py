@@ -72,6 +72,26 @@ def draw_star(p: QPainter, rect: QRectF, filled: bool, color: QColor, radius: fl
     p.restore()
 
 
+def draw_eye(p: QPainter, rect: QRectF, color: QColor):
+    """사각형 정중앙에 미니멀한 눈 아이콘을 그린다 (본 영상 표시용)."""
+    cx, cy = rect.center().x(), rect.center().y()
+    rx = rect.width() * 0.29
+    ry = rect.height() * 0.19
+    path = QPainterPath()
+    path.moveTo(cx - rx, cy)
+    path.quadTo(cx, cy - ry * 1.9, cx + rx, cy)
+    path.quadTo(cx, cy + ry * 1.9, cx - rx, cy)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(QPointF(cx, cy), max(1.9, rx * 0.28), max(1.9, rx * 0.28))
+    p.restore()
+
+
 # ── 벡터 아이콘 (24×24 좌표계, 1.75px 스트로크) ─────────────
 def _draw_glyph(p: QPainter, name: str, color: QColor):
     pen = QPen(color, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
