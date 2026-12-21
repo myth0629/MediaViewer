@@ -124,10 +124,15 @@ class PageWorker(QObject):
                     job = self._jobs.pop(0)
                 self._running = job
                 token = self._token
+            # 설정과 열기 요청이 함께 쌓여 있으면 둘 다 처리한다.
+            # (예전엔 elif 라서 열기/닫기 요청이 버려져 이전 권으로 작업하거나 zip 이 열린 채 남았다)
             try:
                 if config:
-                    self._apply_config(*config)
-                elif open_req:
+                    try:
+                        self._apply_config(*config)
+                    except Exception:
+                        traceback.print_exc()
+                if open_req:
                     self._do_open(*open_req)
                 elif job:
                     self._do_job(token, job)

@@ -44,13 +44,18 @@ def move_to_trash(path: str) -> None:
         FOF_NOCONFIRMATION = 0x0010
         FOF_ALLOWUNDO = 0x0040
         FOF_NOERRORUI = 0x0400
+        FOF_WANTNUKEWARNING = 0x4000   # 휴지통을 못 쓰는 위치(네트워크 드라이브·용량 초과)면 영구 삭제 전에 경고
 
         op = SHFILEOPSTRUCTW()
         op.wFunc = FO_DELETE
         op.pFrom = abs_path + "\0\0"
-        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        # FOF_NOCONFIRMATION 만 있으면 휴지통을 못 쓰는 파일은 묻지 않고 영구 삭제된다.
+        # FOF_WANTNUKEWARNING 을 함께 주면 그 경우에만 Windows 가 확인 창을 띄운다.
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING
         res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-        if res != 0 or op.fAnyOperationsAborted:
+        if op.fAnyOperationsAborted:
+            raise OSError("삭제를 취소했습니다")
+        if res != 0:
             raise OSError(f"휴지통 이동 실패 (오류 코드 {res})")
         return
 
@@ -70,11 +75,23 @@ def move_to_trash(path: str) -> None:
 # ── 중복 의심 파일 탐색 ──────────────────────────────────
 _BRACKET_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）|〔[^〕]*〕")
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+# 괄호 안이 화·권·연도 같은 번호뿐이면 그 번호는 남긴다: "[01]" "(2019)" "(제3권)" "[ep 12]"
+_NUMBER_ONLY_RE = re.compile(
+    r"^\s*(?:#|ep\.?|e|vol\.?|v|제)?\s*(\d+(?:\.\d+)?)\s*(?:화|권|편|기|회|부|話|巻)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_bracket(m: re.Match) -> str:
+    inner = m.group(0)[1:-1]
+    num = _NUMBER_ONLY_RE.match(inner)
+    return f" {num.group(1)} " if num else " "
 
 
 def _compact_title(text: str) -> str:
     s = unicodedata.normalize("NFKC", text or "").casefold()
-    stripped = _BRACKET_RE.sub(" ", s)
+    # 괄호를 통째로 지우면 "Show [01]" 과 "Show [02]" 가 같은 제목이 되므로 번호는 남긴다
+    stripped = _BRACKET_RE.sub(_strip_bracket, s)
     compact = _NON_WORD_RE.sub("", stripped)
     return compact if len(compact) >= 2 else _NON_WORD_RE.sub("", s)
 
@@ -335,6 +352,25 @@ class DuplicatesDialog(QDialog):
         if not checked:
             QMessageBox.information(self, "안내", "삭제할 항목을 먼저 체크하세요.")
             return
+        # 한 그룹을 전부 체크하면 사본이 하나도 남지 않는다
+        all_checked = []
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            n = top.childCount()
+            if n and all(top.child(j).checkState(0) == Qt.CheckState.Checked for j in range(n)):
+                all_checked.append(top.text(0))
+        if all_checked:
+            names = "\n".join(f"· {t}" for t in all_checked[:5])
+            more = f"\n외 {len(all_checked) - 5}개" if len(all_checked) > 5 else ""
+            ans = QMessageBox.warning(
+                self,
+                "모두 삭제 확인",
+                f"아래 그룹은 모든 항목이 체크되어 하나도 남지 않습니다.\n{names}{more}\n\n그래도 진행할까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         ans = QMessageBox.question(
             self,
             "휴지통으로 삭제",

@@ -371,10 +371,16 @@ class ReaderWidget(QWidget):
     def save_progress(self):
         self._save_timer.stop()
         if self.comic and self.sizes:
-            self.db.set_progress(self.comic["id"], self.page)
-            self.comic["last_page"] = self.page
+            page = self.page
+            # 양면 모드의 마지막 펼침면은 [n-2, n-1] 처럼 두 쪽이라, 왼쪽 쪽만 저장하면
+            # '다 읽음'(last_page >= n-1) 판정에 걸리지 않는다. 마지막 펼침면에선 끝 쪽을 저장.
+            if (self.s.page_mode == "double" and self.spreads
+                    and self.cur_spread == len(self.spreads) - 1):
+                page = max(page, max(self.spreads[-1]))
+            self.db.set_progress(self.comic["id"], page)
+            self.comic["last_page"] = page
             self.comic["last_read"] = time.time()
-            self.progress_saved.emit(self.comic["id"], self.page)
+            self.progress_saved.emit(self.comic["id"], page)
 
     # ── 작업자 결과 ────────────────────────────────────
     def _on_opened(self, token, n):

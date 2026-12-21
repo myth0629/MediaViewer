@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage
 
 from .db import Database
+from .sources import is_under
 from .thumbs import thumb_dir
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v", ".ts", ".m2ts",
@@ -250,7 +251,12 @@ class VideoScanner(QObject):
                     continue
                 known = db.video_mtimes_under(root)
                 seen = set()
-                for dirpath, dirnames, filenames in os.walk(root):
+                failed_dirs: list[str] = []
+
+                def onerror(e: OSError, _root=root, _failed=failed_dirs):
+                    _failed.append(e.filename or _root)
+
+                for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
                     dirnames[:] = [d for d in dirnames if not d.startswith((".", "$"))]
                     for name in filenames:
                         if self._stop:
@@ -274,7 +280,8 @@ class VideoScanner(QObject):
                             flush()
                             self.progress.emit(f"영상 스캔 중… {changed}개")
                 flush()
-                gone = [p for p in known if p not in seen]
+                # 잠깐 못 읽은 폴더 아래 영상은 지우지 않는다 (태그·플레이리스트 보호)
+                gone = [p for p in known if p not in seen and not is_under(p, failed_dirs)]
                 if gone:
                     db.delete_video_paths(gone)
                     db.commit()
