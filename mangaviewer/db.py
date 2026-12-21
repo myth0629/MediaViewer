@@ -83,6 +83,14 @@ CREATE TABLE IF NOT EXISTS playlist_items (
     PRIMARY KEY (playlist_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    comic_id   INTEGER NOT NULL,
+    page       INTEGER NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (comic_id, page)
+);
 """
 
 
@@ -309,6 +317,8 @@ class Database:
             "(SELECT id FROM playlists WHERE kind=?)",
             [(i, kind) for i in item_ids],
         )
+        if kind == "comic":
+            self.conn.executemany("DELETE FROM bookmarks WHERE comic_id=?", [(i,) for i in item_ids])
         self._prune_unused_tags()
 
     def _prune_unused_tags(self):
@@ -371,6 +381,45 @@ class Database:
                     [(iid, tid) for iid in item_ids],
                 )
         if clean_rem:
+            self._prune_unused_tags()
+        self.conn.commit()
+
+    def rename_tag(self, old_name: str, new_name: str):
+        """태그 이름 변경 (이미 같은 이름의 태그가 있으면 하나로 병합)."""
+        new_name = new_name.strip().lstrip("#").strip()
+        if not new_name:
+            return
+        old_row = self.conn.execute("SELECT id, name FROM tags WHERE name=?", (old_name,)).fetchone()
+        if not old_row:
+            return
+        old_id = int(old_row["id"])
+        existing = self.conn.execute("SELECT id FROM tags WHERE name=?", (new_name,)).fetchone()
+        if existing and int(existing["id"]) != old_id:
+            new_id = int(existing["id"])
+            for tbl, col in (("comic_tags", "comic_id"), ("video_tags", "video_id")):
+                self.conn.execute(
+                    f"INSERT OR IGNORE INTO {tbl}({col}, tag_id) SELECT {col}, ? FROM {tbl} WHERE tag_id=?",
+                    (new_id, old_id),
+                )
+                self.conn.execute(f"DELETE FROM {tbl} WHERE tag_id=?", (old_id,))
+            self.conn.execute("DELETE FROM tags WHERE id=?", (old_id,))
+        else:
+            self.conn.execute("UPDATE tags SET name=? WHERE id=?", (new_name, old_id))
+        self.conn.commit()
+
+    def delete_tag(self, name: str, kind: str | None = None):
+        """태그 삭제. kind('comic'|'video')를 주면 해당 탭 항목에서만 제거 후 미사용 시 정리, None 이면 전체 삭제."""
+        row = self.conn.execute("SELECT id FROM tags WHERE name=?", (name,)).fetchone()
+        if not row:
+            return
+        tid = int(row[0])
+        if kind is None:
+            self.conn.execute("DELETE FROM comic_tags WHERE tag_id=?", (tid,))
+            self.conn.execute("DELETE FROM video_tags WHERE tag_id=?", (tid,))
+            self.conn.execute("DELETE FROM tags WHERE id=?", (tid,))
+        else:
+            tbl, _ = self._tag_table(kind)
+            self.conn.execute(f"DELETE FROM {tbl} WHERE tag_id=?", (tid,))
             self._prune_unused_tags()
         self.conn.commit()
 
@@ -476,3 +525,30 @@ class Database:
         )
         self.conn.commit()
         return ids
+
+    # ── 페이지 북마크 ──────────────────────────────────
+    def bookmarks(self, comic_id: int) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT page, note, created_at FROM bookmarks WHERE comic_id=? ORDER BY page",
+            (comic_id,),
+        )]
+
+    def toggle_bookmark(self, comic_id: int, page: int, note: str = "") -> bool:
+        """북마크 토글 → 추가되었으면 True, 해제되었으면 False."""
+        exists = self.conn.execute(
+            "SELECT 1 FROM bookmarks WHERE comic_id=? AND page=?", (comic_id, page)
+        ).fetchone()
+        if exists:
+            self.conn.execute("DELETE FROM bookmarks WHERE comic_id=? AND page=?", (comic_id, page))
+            self.conn.commit()
+            return False
+        self.conn.execute(
+            "INSERT INTO bookmarks(comic_id, page, note, created_at) VALUES (?, ?, ?, ?)",
+            (comic_id, page, note, time.time()),
+        )
+        self.conn.commit()
+        return True
+
+    def clear_bookmarks(self, comic_id: int):
+        self.conn.execute("DELETE FROM bookmarks WHERE comic_id=?", (comic_id,))
+        self.conn.commit()

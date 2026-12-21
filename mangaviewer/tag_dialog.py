@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtWidgets import (QCompleter, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
-                               QLayout, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
+                               QLayout, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea,
+                               QVBoxLayout, QWidget)
 
 from . import theme
 from .sources import natural_key
@@ -70,11 +71,14 @@ class FlowLayout(QLayout):
 
 
 class TagEditDialog(QDialog):
-    def __init__(self, header: str, item_tags_list: list[list[str]], all_tags: list[str], parent=None):
+    def __init__(self, header: str, item_tags_list: list[list[str]], all_tags: list[str],
+                 parent=None, on_delete_tag=None):
         super().__init__(parent)
         self.setWindowTitle("태그 편집")
         self.setMinimumSize(460, 340)
         theme.apply_dark_titlebar(self)
+        self._on_delete_tag = on_delete_tag
+        self.deleted_tags: list[str] = []
 
         n_items = len(item_tags_list)
         # 태그별 초기 상태 계산 (대소문자 무관 정규화, 표시 이름은 기존 이름 우선)
@@ -145,6 +149,8 @@ class TagEditDialog(QDialog):
         hint_text = "클릭해서 태그를 켜고 끌 수 있습니다."
         if n_items > 1:
             hint_text += "  점선 테두리는 일부 항목에만 적용된 태그입니다."
+        if on_delete_tag is not None:
+            hint_text += "  (태그 우클릭: 완전 삭제)"
         hint = QLabel(hint_text)
         hint.setStyleSheet("color: #8c94a3; font-size: 12px;")
         hint.setWordWrap(True)
@@ -177,9 +183,41 @@ class TagEditDialog(QDialog):
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setProperty("tagChip", True)
         btn.clicked.connect(lambda _=False, k=key: self._toggle_chip(k))
+        if self._on_delete_tag is not None:
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(lambda pos, k=key, b=btn: self._chip_menu(k, b, pos))
         self._buttons[key] = btn
         self._flow.addWidget(btn)
         self._refresh_chip(key)
+
+    def _chip_menu(self, key: str, btn: QPushButton, pos: QPoint):
+        name = self._display.get(key)
+        if not name:
+            return
+        m = QMenu(self)
+        m.addAction(f"'{name}' 태그 완전 삭제", lambda: self._delete_chip_tag(key))
+        m.exec(btn.mapToGlobal(pos))
+
+    def _delete_chip_tag(self, key: str):
+        name = self._display.get(key)
+        if not name:
+            return
+        ans = QMessageBox.question(
+            self, "태그 삭제", f"'{name}' 태그를 라이브러리 전체에서 삭제할까요?"
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if self._on_delete_tag:
+            self._on_delete_tag(name)
+        self.deleted_tags.append(name)
+        btn = self._buttons.pop(key, None)
+        if btn is not None:
+            self._flow.removeWidget(btn)
+            btn.deleteLater()
+        self._state.pop(key, None)
+        self._initial.pop(key, None)
+        self._display.pop(key, None)
+        self._sync_empty()
 
     def _refresh_chip(self, key: str):
         btn = self._buttons[key]

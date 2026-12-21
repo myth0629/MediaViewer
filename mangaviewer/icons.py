@@ -260,6 +260,54 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 16.2))
         p.drawLine(QPointF(14.0, 10.2), QPointF(14.0, 16.2))
 
+    elif name == "panel_left":
+        p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.5, 2.5)
+        p.drawLine(QPointF(9.2, 4.5), QPointF(9.2, 19.5))
+
+    elif name == "close":
+        p.drawLine(QPointF(7.0, 7.0), QPointF(17.0, 17.0))
+        p.drawLine(QPointF(17.0, 7.0), QPointF(7.0, 17.0))
+
+    elif name == "shuffle":
+        path1 = QPainterPath()
+        path1.moveTo(3.8, 17.0)
+        path1.cubicTo(9.5, 17.0, 11.5, 7.0, 19.2, 7.0)
+        p.drawPath(path1)
+        path2 = QPainterPath()
+        path2.moveTo(3.8, 7.0)
+        path2.cubicTo(9.5, 7.0, 11.5, 17.0, 19.2, 17.0)
+        p.drawPath(path2)
+        p.drawLine(QPointF(16.6, 4.6), QPointF(19.5, 7.0))
+        p.drawLine(QPointF(16.6, 9.4), QPointF(19.5, 7.0))
+        p.drawLine(QPointF(16.6, 14.6), QPointF(19.5, 17.0))
+        p.drawLine(QPointF(16.6, 19.4), QPointF(19.5, 17.0))
+
+    elif name in ("bookmark", "bookmark_filled"):
+        path = QPainterPath()
+        path.moveTo(6.5, 4.2)
+        path.lineTo(17.5, 4.2)
+        path.quadTo(18.5, 4.2, 18.5, 5.2)
+        path.lineTo(18.5, 19.8)
+        path.lineTo(12.0, 15.6)
+        path.lineTo(5.5, 19.8)
+        path.lineTo(5.5, 5.2)
+        path.quadTo(5.5, 4.2, 6.5, 4.2)
+        path.closeSubpath()
+        if name == "bookmark_filled":
+            p.setBrush(color)
+        p.drawPath(path)
+
+    elif name == "help":
+        p.drawEllipse(QPointF(12.0, 12.0), 8.4, 8.4)
+        arc = QPainterPath()
+        arc.moveTo(9.5, 9.5)
+        arc.cubicTo(9.5, 7.2, 14.5, 7.2, 14.5, 9.6)
+        arc.cubicTo(14.5, 11.5, 12.0, 11.6, 12.0, 13.5)
+        p.drawPath(arc)
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(12.0, 16.5), 1.05, 1.05)
+
 
 def _render_pm(name: str, color: str, size: int) -> QPixmap:
     dpr = 2
@@ -297,20 +345,21 @@ def icon(name: str, color: str = "#c8ced8", active_color: str | None = "#e8a33d"
 class SidebarDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._c_sel_bg = QColor("#252a35")
-        self._c_hover_bg = QColor("#20242e")
+        self._c_sel_bg = QColor("#242934")
+        self._c_hover_bg = QColor("#1f242d")
         self._c_accent = QColor("#e8a33d")
-        self._c_text = QColor("#dde1e8")
-        self._c_muted = QColor("#78808f")
+        self._c_text = QColor("#d6dbe4")
+        self._c_muted = QColor("#6b7484")
+        self._c_muted_hover = QColor("#8e97a8")
+        self._c_zero = QColor("#4a5260")
         self._c_header = QColor("#6b7382")
         self._c_divider = QColor("#262b36")
-        self._c_pill_bg = QColor(255, 255, 255, 14)
         self._c_pill_sel = QColor(232, 163, 61, 34)
 
     def sizeHint(self, option, index):
         if index.data(HEADER_ROLE):
-            return QSize(0, 32)
-        return QSize(0, 32)
+            return QSize(0, 28)
+        return QSize(0, 28)
 
     def paint(self, p: QPainter, option, index):
         p.save()
@@ -319,13 +368,13 @@ class SidebarDelegate(QStyledItemDelegate):
 
         if index.data(HEADER_ROLE):
             p.setPen(QPen(self._c_divider, 1))
-            p.drawLine(rect.left() + 12, rect.top() + 6, rect.right() - 12, rect.top() + 6)
+            p.drawLine(rect.left() + 10, rect.top() + 4, rect.right() - 10, rect.top() + 4)
             f = QFont(option.font)
             f.setPixelSize(11)
             f.setWeight(QFont.Weight.DemiBold)
             p.setFont(f)
             p.setPen(self._c_header)
-            p.drawText(rect.adjusted(14, 10, -12, 0),
+            p.drawText(rect.adjusted(12, 8, -10, 0),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        str(index.data(Qt.ItemDataRole.DisplayRole) or ""))
             p.restore()
@@ -333,19 +382,18 @@ class SidebarDelegate(QStyledItemDelegate):
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        pill = rect.adjusted(6, 2, -6, -2)
+        pill = rect.adjusted(4, 1, -4, -1)
 
         if selected:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(self._c_sel_bg)
-            p.drawRoundedRect(pill, 7, 7)
-            # 얇은 좌측 강조 바
+            p.drawRoundedRect(pill, 6, 6)
             p.setBrush(self._c_accent)
-            p.drawRoundedRect(QRectF(pill.left() + 2, pill.top() + 6, 3, pill.height() - 12), 1.5, 1.5)
+            p.drawRoundedRect(QRectF(pill.left() + 2, pill.top() + 5, 3, pill.height() - 10), 1.5, 1.5)
         elif hover:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(self._c_hover_bg)
-            p.drawRoundedRect(pill, 7, 7)
+            p.drawRoundedRect(pill, 6, 6)
 
         label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         count = index.data(COUNT_ROLE)
@@ -358,22 +406,34 @@ class SidebarDelegate(QStyledItemDelegate):
                 fc.setWeight(QFont.Weight.DemiBold)
             fmc = QFontMetrics(fc)
             tw = fmc.horizontalAdvance(cnt_text)
-            bw = max(22, tw + 12)
-            bh = 18
-            bx = pill.right() - bw - 6
-            by = pill.center().y() - bh // 2
-            br = QRect(bx, by, bw, bh)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(self._c_pill_sel if selected else self._c_pill_bg)
-            p.drawRoundedRect(br, 9, 9)
-            p.setFont(fc)
-            p.setPen(self._c_accent if selected else self._c_muted)
-            p.drawText(br, Qt.AlignmentFlag.AlignCenter, cnt_text)
-            count_w = bw + 12
+            if selected:
+                bw = max(22, tw + 12)
+                bh = 18
+                bx = pill.right() - bw - 6
+                by = pill.center().y() - bh // 2
+                br = QRect(bx, by, bw, bh)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(self._c_pill_sel)
+                p.drawRoundedRect(br, 9, 9)
+                p.setFont(fc)
+                p.setPen(self._c_accent)
+                p.drawText(br, Qt.AlignmentFlag.AlignCenter, cnt_text)
+                count_w = bw + 10
+            else:
+                # 비선택 항목은 알약 배경 없이 깔끔한 우측 정렬 숫자만 표시
+                bx = pill.right() - tw - 8
+                br = QRect(bx, pill.top(), tw + 2, pill.height())
+                p.setFont(fc)
+                if count == 0:
+                    p.setPen(self._c_zero)
+                else:
+                    p.setPen(self._c_muted_hover if hover else self._c_muted)
+                p.drawText(br, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, cnt_text)
+                count_w = tw + 12
 
         fg = index.data(Qt.ItemDataRole.ForegroundRole)
         ft = QFont(option.font)
-        ft.setPixelSize(13)
+        ft.setPixelSize(12.5)
         if selected:
             ft.setWeight(QFont.Weight.DemiBold)
             p.setPen(QColor("#f5f7fa"))
@@ -382,7 +442,7 @@ class SidebarDelegate(QStyledItemDelegate):
         else:
             p.setPen(self._c_text)
         p.setFont(ft)
-        text_rect = QRect(pill.left() + 12, pill.top(), pill.width() - 18 - count_w, pill.height())
+        text_rect = QRect(pill.left() + 11, pill.top(), pill.width() - 16 - count_w, pill.height())
         elided = QFontMetrics(ft).elidedText(label, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
         p.restore()

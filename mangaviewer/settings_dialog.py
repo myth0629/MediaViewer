@@ -12,6 +12,7 @@ from .videotools import find_potplayer
 
 class SettingsDialog(QDialog):
     update_requested = Signal()
+    help_requested = Signal()
 
     def __init__(self, settings, status: str, qualities: list[str], parent=None):
         super().__init__(parent)
@@ -83,6 +84,9 @@ class SettingsDialog(QDialog):
         ver_row.addWidget(QLabel(f"v{__version__} ({mode})"), 1)
         check_btn = QPushButton("업데이트 확인…")
         check_btn.clicked.connect(self.update_requested.emit)
+        help_btn = QPushButton("단축키 안내 (F1)")
+        help_btn.clicked.connect(self.help_requested.emit)
+        ver_row.addWidget(help_btn)
         ver_row.addWidget(check_btn)
         u.addRow("현재 버전", ver_row)
         self.check_updates = QCheckBox("시작할 때 새 버전 자동 확인")

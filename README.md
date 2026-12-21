@@ -174,6 +174,8 @@ mangaviewer/
   meta.py               작가/작품/권 분석 (ComicInfo.xml, 파일 이름, 규칙)
   meta_dialog.py        작가/작품 일괄 편집 창
   tag_dialog.py         태그 일괄 편집 창 (칩 UI)
+  fileops.py            휴지통 삭제 및 중복 의심 파일 정리 창
+  help_dialog.py        단축키 안내 창 (F1 / ?)
   icons.py              앱 아이콘 로더, 벡터 UI 아이콘, 사이드바 델리게이트
   settings_dialog.py    설정 창
   updater.py            GitHub Releases 연동 업데이트 확인·다운로드·자동 설치

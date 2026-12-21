@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import random
 import time
 from datetime import datetime
 
@@ -19,8 +20,8 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFon
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy,
-                               QSlider, QStackedWidget, QStyle, QStyledItemDelegate, QTableView,
-                               QToolBar, QToolButton, QVBoxLayout, QWidget)
+                               QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
+                               QTableView, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import icons, theme
 from .cache import ByteLRU
@@ -35,7 +36,7 @@ COMIC_ROLE = Qt.ItemDataRole.UserRole + 1
 HEADERS = ["★", "제목", "작가", "작품", "권", "페이지", "진행률", "조회", "최근 읽음", "수정일", "추가한 날", "태그", "형식"]
 
 SORTS = [("title", "작품·권순"), ("author", "작가순"), ("mtime", "날짜순"), ("added", "최근 추가순"),
-         ("read", "최근 읽은순"), ("views", "많이 본 순"), ("progress", "진행률순")]
+         ("read", "최근 읽은순"), ("views", "많이 본 순"), ("progress", "진행률순"), ("random", "랜덤순")]
 DESC_DEFAULT_SORTS = {"mtime", "added", "read", "views", "progress"}
 GROUP_MODES = [("work", "작품별"), ("author", "작가별"), ("folder", "폴더별"), ("tag", "태그별")]
 UNKNOWN = {"work": "작품 정보 없음", "author": "작가 미상", "folder": "(최상위 폴더)", "tag": "태그 없음"}
@@ -106,6 +107,8 @@ def _sort_key(key: str):
         return lambda c: (-c["favorite"], c["_kt"])
     if key == "tags":
         return lambda c: (not c.get("_tags"), ", ".join(c.get("_tags", ())), c["_kt"])
+    if key == "random":
+        return lambda c: c.get("_rand", 0.0)
     if key == "kind":
         return lambda c: (c["kind"], c["_kt"])
     return lambda c: c["_kt"]
@@ -131,6 +134,7 @@ class ComicModel(QAbstractTableModel):
         vol = c.get("volume")
         tags = c.get("_tags") or []
         c["_tags"] = tags
+        c.setdefault("_rand", random.random())
         c["_kt"] = (natural_key(work), vol is None, vol or 0, natural_key(c["title"]))
         tag_str = " ".join(tags) + " " + " ".join("#" + t for t in tags) if tags else ""
         c["_fold"] = "\n".join((c["title"], c["series"], c["author"], c["work"], tag_str)).casefold()
@@ -162,6 +166,12 @@ class ComicModel(QAbstractTableModel):
     def set_sort(self, key: str, desc: bool):
         self.sort_key, self.sort_desc = key, desc
         if self.playlist_order is None:
+            self.resort()
+
+    def shuffle(self):
+        for c in self.rows:
+            c["_rand"] = random.random()
+        if self.sort_key == "random" and self.playlist_order is None:
             self.resort()
 
     def set_playlist_order(self, item_ids: list[int] | None):
@@ -522,6 +532,8 @@ class CoverDelegate(QStyledItemDelegate):
 # ── 라이브러리 위젯 ──────────────────────────────────────
 class LibraryWidget(QWidget):
     open_requested = Signal(dict, bool, object)   # comic, 처음부터 읽기 여부, playlist(list[dict] | None)
+    open_background_requested = Signal(dict, object)  # comic, playlist(list[dict] | None)
+    comics_deleted = Signal(list)                 # 삭제된 comic_id 목록 (열린 탭 닫기용)
     status_message = Signal(str)
     rescan_requested = Signal()
     settings_requested = Signal()
@@ -542,6 +554,15 @@ class LibraryWidget(QWidget):
         tb = QToolBar()
         tb.setIconSize(QSize(15, 15))
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.act_sidebar = tb.addAction(icons.icon("panel_left"), "사이드바")
+        self.act_sidebar.setCheckable(True)
+        self.act_sidebar.setChecked(not settings.extra.get("sidebar_hidden", False))
+        self.act_sidebar.setToolTip("사이드바 보이기/숨기기 (Ctrl+B)")
+        self.act_sidebar.toggled.connect(self._set_sidebar_visible)
+        sb_btn = tb.widgetForAction(self.act_sidebar)
+        if sb_btn:
+            sb_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        tb.addSeparator()
         self.add_btn = QToolButton(text="폴더 추가")
         self.add_btn.setIcon(icons.icon("folder_plus"))
         self.add_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -581,6 +602,11 @@ class LibraryWidget(QWidget):
         self.order_btn.setChecked(settings.sort_desc)
         self.order_btn.toggled.connect(self._apply_sort)
         tb.addWidget(self.order_btn)
+        act_rand = tb.addAction(icons.icon("shuffle"), "랜덤", self.open_random)
+        act_rand.setToolTip("현재 목록에서 랜덤으로 열기 (Ctrl+R)")
+        r_btn = tb.widgetForAction(act_rand)
+        if r_btn:
+            r_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -608,39 +634,106 @@ class LibraryWidget(QWidget):
         self._tb = tb
         tb.addAction(icons.icon("settings"), "설정", self.settings_requested.emit)
 
-        # 사이드바
+        # 사이드바 (상단 고정: 기본 분류·플레이리스트 / 하단 스크롤: 작품·작가·폴더·태그)
         self._playlists: dict[int, dict] = {}
         self._active_playlist_id: int | None = None
-        self.sidebar = QListWidget(objectName="sidebar")
-        self.sidebar.setMouseTracking(True)
-        self.sidebar.setItemDelegate(icons.SidebarDelegate(self.sidebar))
-        self.sidebar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.sidebar.customContextMenuRequested.connect(self._sidebar_context_menu)
+        self._cur_side_key: tuple = ("cat", "all")
+        self._cached_groups: dict[str, int] = {}
+
+        def _make_list():
+            lw = QListWidget(objectName="sidebar")
+            lw.setMouseTracking(True)
+            lw.setItemDelegate(icons.SidebarDelegate(lw))
+            lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            lw.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+            return lw
+
+        self.nav_list = _make_list()
+        self.nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav_list.setFixedHeight(len(CATEGORIES) * 28 + 6)
+        self.nav_list.itemClicked.connect(lambda it: self._select_side_item(self.nav_list, it))
+
+        pl_head = QHBoxLayout()
+        pl_head.setContentsMargins(6, 4, 4, 0)
+        pl_head.setSpacing(4)
+        pl_head.addWidget(QLabel("플레이리스트", objectName="sideSection"))
+        pl_head.addStretch()
+        add_pl_btn = QToolButton(objectName="sideIconBtn")
+        add_pl_btn.setIcon(icons.icon("plus", "#8c94a3", "#e8a33d", 14))
+        add_pl_btn.setIconSize(QSize(14, 14))
+        add_pl_btn.setToolTip("새 플레이리스트 만들기")
+        add_pl_btn.setFixedSize(24, 24)
+        add_pl_btn.clicked.connect(lambda: self.create_playlist())
+        pl_head.addWidget(add_pl_btn)
+
+        self.pl_list = _make_list()
+        self.pl_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.pl_list.customContextMenuRequested.connect(self._sidebar_context_menu)
+        self.pl_list.itemClicked.connect(lambda it: self._select_side_item(self.pl_list, it))
+        self.pl_list.hide()
+
         self.group_combo = QComboBox()
         for k, label in GROUP_MODES:
             self.group_combo.addItem(label, k)
         self.group_combo.setCurrentIndex(max(0, self.group_combo.findData(settings.extra.get("group_mode", "work"))))
-        self.group_combo.setToolTip("사이드바 분류 방식")
+        self.group_combo.setToolTip("분류 기준")
         self.group_combo.currentIndexChanged.connect(self._group_mode_changed)
-        add_pl_btn = QToolButton()
-        add_pl_btn.setIcon(icons.icon("plus"))
-        add_pl_btn.setToolTip("새 플레이리스트 만들기")
-        add_pl_btn.clicked.connect(lambda: self.create_playlist())
-        side_top = QHBoxLayout()
-        side_top.setContentsMargins(0, 0, 0, 0)
-        side_top.setSpacing(6)
-        side_top.addWidget(self.group_combo, 1)
-        side_top.addWidget(add_pl_btn)
-        side = QWidget(objectName="sidebarContainer")
-        side.setFixedWidth(226)
-        sl = QVBoxLayout(side)
-        sl.setContentsMargins(10, 10, 10, 0)
+
+        self.min2_btn = QToolButton(text="2+", objectName="sideChip")
+        self.min2_btn.setCheckable(True)
+        self.min2_btn.setChecked(settings.extra.get("sidebar_min2", True))
+        self.min2_btn.setToolTip("2권 이상인 시리즈·작가만 표시 (1권 단권 숨김)")
+        self.min2_btn.toggled.connect(self._group_opts_changed)
+
+        self.group_sort_btn = QToolButton(objectName="sideChip")
+        self.group_sort_btn.setCheckable(True)
+        self.group_sort_btn.setChecked(settings.extra.get("sidebar_sort_count", True))
+        self.group_sort_btn.setToolTip("권수 많은 순 / 이름순 전환")
+        self.group_sort_btn.toggled.connect(self._group_opts_changed)
+
+        grp_ctrl = QHBoxLayout()
+        grp_ctrl.setContentsMargins(6, 2, 6, 0)
+        grp_ctrl.setSpacing(4)
+        grp_ctrl.addWidget(self.group_combo, 1)
+        grp_ctrl.addWidget(self.min2_btn)
+        grp_ctrl.addWidget(self.group_sort_btn)
+
+        self.side_filter = QLineEdit(objectName="sideFilter", placeholderText="분류 필터…")
+        self.side_filter.setClearButtonEnabled(True)
+        self._side_filter_timer = QTimer(self, singleShot=True, interval=120)
+        self._side_filter_timer.timeout.connect(self._populate_group_list)
+        self.side_filter.textChanged.connect(lambda _: self._side_filter_timer.start())
+        sf_wrap = QHBoxLayout()
+        sf_wrap.setContentsMargins(6, 0, 6, 0)
+        sf_wrap.addWidget(self.side_filter)
+
+        self.group_list = _make_list()
+        self.group_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.group_list.customContextMenuRequested.connect(self._group_context_menu)
+        self.group_list.itemClicked.connect(lambda it: self._select_side_item(self.group_list, it))
+
+        self.singles_btn = QPushButton(objectName="sideFooterLink")
+        self.singles_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.singles_btn.clicked.connect(lambda: self.min2_btn.setChecked(False))
+        self.singles_btn.hide()
+
+        self.side_panel = QWidget(objectName="sidebarContainer")
+        self.side_panel.setMinimumWidth(185)
+        self.side_panel.setMaximumWidth(440)
+        sl = QVBoxLayout(self.side_panel)
+        sl.setContentsMargins(4, 8, 4, 4)
         sl.setSpacing(6)
-        sl.addLayout(side_top)
-        sl.addWidget(self.sidebar, 1)
-        self.sidebar.currentItemChanged.connect(self._sidebar_changed)
+        sl.addWidget(self.nav_list)
+        sl.addLayout(pl_head)
+        sl.addWidget(self.pl_list)
+        sl.addWidget(QFrame(objectName="sideDivider"))
+        sl.addLayout(grp_ctrl)
+        sl.addLayout(sf_wrap)
+        sl.addWidget(self.group_list, 1)
+        sl.addWidget(self.singles_btn)
         self._sidebar_timer = QTimer(self, singleShot=True, interval=300)
         self._sidebar_timer.timeout.connect(self._rebuild_sidebar)
+        self._sync_group_opt_labels()
 
         # 격자 보기
         self.grid = QListView(objectName="grid")
@@ -686,6 +779,7 @@ class LibraryWidget(QWidget):
         hh.setSectionsClickable(True)
         hh.sectionClicked.connect(self._header_clicked)
         self.table.clicked.connect(self._table_clicked)
+        self.table.viewport().installEventFilter(self)
 
         for v in (self.grid, self.table):
             v.activated.connect(lambda idx: self._open_index(idx, False))
@@ -761,28 +855,39 @@ class LibraryWidget(QWidget):
         pbl.addWidget(btn_del)
         self.pl_bar.hide()
 
-        right_col = QVBoxLayout()
+        right_wrap = QWidget()
+        right_col = QVBoxLayout(right_wrap)
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(0)
         right_col.addWidget(self.pl_bar)
         right_col.addWidget(self.stack, 1)
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        body.addWidget(side)
-        body.addLayout(right_col, 1)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(3)
+        self.splitter.addWidget(self.side_panel)
+        self.splitter.addWidget(right_wrap)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        sw = int(settings.extra.get("sidebar_width", 240))
+        self.splitter.setSizes([max(185, min(420, sw)), 1000])
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        self.side_panel.setVisible(self.act_sidebar.isChecked())
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(tb)
-        lay.addLayout(body)
+        lay.addWidget(self.splitter, 1)
 
         QShortcut(QKeySequence.StandardKey.Find, self, self.search.setFocus)
+        QShortcut(QKeySequence("Ctrl+B"), self, self.act_sidebar.toggle)
+        QShortcut(QKeySequence("Ctrl+R"), self, self.open_random)
         QShortcut(QKeySequence("Ctrl+D"), self, self._toggle_current_favorite)
         QShortcut(QKeySequence("Ctrl+E"), self, self.edit_meta)
         QShortcut(QKeySequence("Ctrl+T"), self, self.edit_tags)
+        QShortcut(QKeySequence("Ctrl+Shift+D"), self, self.find_duplicates)
+        QShortcut(QKeySequence(Qt.Key.Key_Delete), self, self.trash_selected)
         QShortcut(QKeySequence("Ctrl+A"), self, lambda: self._current_view().selectAll())
 
         self._view = settings.view_mode
@@ -805,18 +910,39 @@ class LibraryWidget(QWidget):
         self._update_stack()
         self._sidebar_timer.start()
 
+    def _set_sidebar_visible(self, vis: bool):
+        self.side_panel.setVisible(vis)
+        self.settings.extra["sidebar_hidden"] = not vis
+
+    def _on_splitter_moved(self, *_):
+        w = self.splitter.sizes()[0]
+        if w > 0:
+            self.settings.extra["sidebar_width"] = w
+
     def _group_mode(self) -> str:
         return self.group_combo.currentData()
 
+    def _sync_group_opt_labels(self):
+        mode = self._group_mode()
+        self.min2_btn.setVisible(mode in ("work", "author"))
+        self.group_sort_btn.setText("많은순" if self.group_sort_btn.isChecked() else "이름순")
+
     def _group_mode_changed(self, _i):
         self.settings.extra["group_mode"] = self._group_mode()
-        self.sidebar.setCurrentRow(0)
+        self.side_filter.clear()
+        self._sync_group_opt_labels()
+        if self._cur_side_key[0] == "group":
+            self._cur_side_key = ("cat", "all")
         self._rebuild_sidebar()
+
+    def _group_opts_changed(self, *_):
+        self.settings.extra["sidebar_min2"] = self.min2_btn.isChecked()
+        self.settings.extra["sidebar_sort_count"] = self.group_sort_btn.isChecked()
+        self._sync_group_opt_labels()
+        self._populate_group_list()
 
     def _rebuild_sidebar(self):
         self._sidebar_timer.stop()
-        cur = self.sidebar.currentItem()
-        cur_key = cur.data(Qt.ItemDataRole.UserRole) if cur else ("cat", "all")
         mode = self._group_mode()
         counts = dict.fromkeys(("all", "reading", "fav", "unread", "done"), 0)
         groups: dict[str, int] = {}
@@ -842,63 +968,124 @@ class LibraryWidget(QWidget):
             else:
                 g = group_value(c, mode)
                 groups[g] = groups.get(g, 0) + 1
+        self._cached_groups = groups
         pls = self.db.playlists("comic")
         self._playlists = {p["id"]: p for p in pls}
-        self.sidebar.setUpdatesEnabled(False)
-        self.sidebar.blockSignals(True)
-        self.sidebar.clear()
-        select = None
+
+        # 1) 상단 기본 분류
+        self.nav_list.setUpdatesEnabled(False)
+        self.nav_list.clear()
         for key, label in CATEGORIES:
             it = QListWidgetItem(label)
             it.setData(Qt.ItemDataRole.UserRole, ("cat", key))
             it.setData(icons.COUNT_ROLE, counts[key])
-            self.sidebar.addItem(it)
-            if cur_key == ("cat", key):
-                select = it
-        if pls:
-            head = QListWidgetItem("플레이리스트")
-            head.setFlags(Qt.ItemFlag.NoItemFlags)
-            head.setData(icons.HEADER_ROLE, True)
-            self.sidebar.addItem(head)
-            for p in pls:
-                cnt = sum(1 for iid in p["item_ids"] if iid in valid_ids)
-                it = QListWidgetItem(p["name"])
-                it.setData(Qt.ItemDataRole.UserRole, ("playlist", p["id"]))
-                it.setData(icons.COUNT_ROLE, cnt)
-                self.sidebar.addItem(it)
-                if cur_key == ("playlist", p["id"]):
-                    select = it
-        if groups:
-            head = QListWidgetItem(dict(GROUP_MODES)[mode].replace("별", ""))
-            head.setFlags(Qt.ItemFlag.NoItemFlags)
-            head.setData(icons.HEADER_ROLE, True)
-            self.sidebar.addItem(head)
-            names = sorted((g for g in groups if g), key=natural_key)
-            if "" in groups:          # 미상은 맨 위에 모아서 고치기 쉽게
-                names.insert(0, "")
-            for name in names:
-                it = QListWidgetItem(name or UNKNOWN[mode])
-                it.setData(Qt.ItemDataRole.UserRole, ("group", name))
-                it.setData(icons.COUNT_ROLE, groups[name])
-                if not name:
-                    it.setForeground(theme.SUBTEXT)
-                    if mode != "tag":
-                        it.setToolTip("선택한 뒤 Ctrl+A → Ctrl+E 로 한꺼번에 정리할 수 있습니다")
-                self.sidebar.addItem(it)
-                if cur_key == ("group", name):
-                    select = it
-        self.sidebar.setCurrentItem(select or self.sidebar.item(0))
-        self.sidebar.blockSignals(False)
-        self.sidebar.setUpdatesEnabled(True)
-        self._sidebar_changed(self.sidebar.currentItem(), None)
+            self.nav_list.addItem(it)
+        self.nav_list.setUpdatesEnabled(True)
 
-    def _sidebar_changed(self, item, _prev):
+        # 2) 플레이리스트
+        self.pl_list.setUpdatesEnabled(False)
+        self.pl_list.clear()
+        for p in pls:
+            cnt = sum(1 for iid in p["item_ids"] if iid in valid_ids)
+            it = QListWidgetItem(p["name"])
+            it.setData(Qt.ItemDataRole.UserRole, ("playlist", p["id"]))
+            it.setData(icons.COUNT_ROLE, cnt)
+            self.pl_list.addItem(it)
+        self.pl_list.setUpdatesEnabled(True)
+        if pls:
+            self.pl_list.setMaximumHeight(min(150, len(pls) * 28 + 6))
+            self.pl_list.setMinimumHeight(min(150, len(pls) * 28 + 6))
+            self.pl_list.show()
+        else:
+            self.pl_list.hide()
+
+        # 3) 하단 그룹 목록
+        self._sync_group_opt_labels()
+        self._populate_group_list()
+        self._restore_side_selection()
+
+    def _populate_group_list(self):
+        mode = self._group_mode()
+        groups = self._cached_groups
+        flt = self.side_filter.text().strip().casefold()
+        min2 = mode in ("work", "author") and self.min2_btn.isChecked() and not flt
+        by_count = self.group_sort_btn.isChecked()
+
+        hidden_singles = 0
+        names = []
+        for g, cnt in groups.items():
+            if not g:
+                continue
+            if flt and flt not in g.casefold():
+                continue
+            if min2 and cnt < 2:
+                hidden_singles += 1
+                continue
+            names.append(g)
+
+        if by_count:
+            names.sort(key=lambda g: (-groups[g], natural_key(g)))
+        else:
+            names.sort(key=natural_key)
+
+        if "" in groups and (not flt or flt in UNKNOWN[mode].casefold()):
+            names.insert(0, "")
+
+        self.group_list.setUpdatesEnabled(False)
+        self.group_list.clear()
+        for name in names:
+            it = QListWidgetItem(name or UNKNOWN[mode])
+            it.setData(Qt.ItemDataRole.UserRole, ("group", name))
+            it.setData(icons.COUNT_ROLE, groups[name])
+            if not name:
+                it.setForeground(theme.SUBTEXT)
+                if mode != "tag":
+                    it.setToolTip("선택한 뒤 Ctrl+A → Ctrl+E 로 한꺼번에 정리할 수 있습니다")
+            self.group_list.addItem(it)
+            if self._cur_side_key == ("group", name):
+                self.group_list.setCurrentItem(it)
+        self.group_list.setUpdatesEnabled(True)
+
+        if hidden_singles:
+            self.singles_btn.setText(f"단권 {hidden_singles:,}개 숨김  ·  모두 보기")
+            self.singles_btn.show()
+        else:
+            self.singles_btn.hide()
+
+    def _restore_side_selection(self):
+        target = self._cur_side_key
+        found = False
+        for lw in (self.nav_list, self.pl_list, self.group_list):
+            lw.blockSignals(True)
+            lw.clearSelection()
+            lw.setCurrentRow(-1)
+            for i in range(lw.count()):
+                it = lw.item(i)
+                if it.data(Qt.ItemDataRole.UserRole) == target:
+                    lw.setCurrentItem(it)
+                    found = True
+                    break
+            lw.blockSignals(False)
+        if not found:
+            self._cur_side_key = ("cat", "all")
+            if self.nav_list.count():
+                self.nav_list.setCurrentRow(0)
+        self._apply_sidebar_key(*self._cur_side_key)
+
+    def _select_side_item(self, src_list: QListWidget, item: QListWidgetItem):
         if not item:
             return
         data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
-        kind, key = data
+        for lw in (self.nav_list, self.pl_list, self.group_list):
+            if lw is not src_list:
+                lw.clearSelection()
+                lw.setCurrentRow(-1)
+        self._cur_side_key = data
+        self._apply_sidebar_key(*data)
+
+    def _apply_sidebar_key(self, kind: str, key):
         if kind == "playlist":
             p = self._playlists.get(key)
             if not p:
@@ -934,7 +1121,10 @@ class LibraryWidget(QWidget):
         return [c for iid in p["item_ids"] if (c := self.model.comic(iid))]
 
     def _sort_combo_changed(self, _idx):
-        want_desc = self.sort_combo.currentData() in DESC_DEFAULT_SORTS
+        key = self.sort_combo.currentData()
+        if key == "random":
+            self.model.shuffle()
+        want_desc = key in DESC_DEFAULT_SORTS
         if self.order_btn.isChecked() != want_desc:
             self.order_btn.blockSignals(True)
             self.order_btn.setChecked(want_desc)
@@ -986,6 +1176,15 @@ class LibraryWidget(QWidget):
                 and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.size_slider.setValue(self.size_slider.value() + (12 if ev.angleDelta().y() > 0 else -12))
             return True
+        if obj in (self.grid.viewport(), self.table.viewport()) \
+                and ev.type() == QEvent.Type.MouseButtonRelease \
+                and ev.button() == Qt.MouseButton.MiddleButton:
+            view = self.grid if obj is self.grid.viewport() else self.table
+            c = self._comic_at(view.indexAt(ev.position().toPoint()))
+            if c:
+                pl = self._active_playlist_comics() if self._active_playlist_id else None
+                self.open_background_requested.emit(c, pl)
+                return True
         return super().eventFilter(obj, ev)
 
     # ── 동작 ─────────────────────────────────────────
@@ -1001,6 +1200,74 @@ class LibraryWidget(QWidget):
         if c:
             pl = self._active_playlist_comics() if self._active_playlist_id else None
             self.open_requested.emit(c, from_start, pl)
+
+    def open_random(self):
+        n = self.proxy.rowCount()
+        if n <= 0:
+            self.status_message.emit("열 수 있는 만화가 없습니다")
+            return
+        r = random.randrange(n)
+        idx = self.proxy.index(r, COL_TITLE)
+        c = self._comic_at(idx)
+        if c:
+            view = self._current_view()
+            view.setCurrentIndex(idx)
+            view.scrollTo(idx)
+            pl = self._active_playlist_comics() if self._active_playlist_id else None
+            self.open_requested.emit(c, False, pl)
+
+    def _on_trashed_paths(self, paths: list[str]):
+        if not paths:
+            return
+        gone_set = set(paths)
+        gone_ids = [c["id"] for c in self.model.rows if c["path"] in gone_set]
+        if gone_ids:
+            self.comics_deleted.emit(gone_ids)
+        self.db.delete_paths(paths)
+        self.db.commit()
+        self.model.remove_paths(paths)
+        self._rebuild_sidebar()
+        self._update_stack()
+
+    def trash_selected(self, items: list[dict] | None = None):
+        from .fileops import move_to_trash
+        if items is None:
+            if not self._current_view().hasFocus():
+                return
+            items = self._selected()
+        if not items:
+            return
+        label = f"'{items[0]['title']}'" if len(items) == 1 else f"선택한 {len(items)}권"
+        ans = QMessageBox.question(
+            self, "휴지통으로 삭제", f"{label}을(를) 휴지통으로 보낼까요?\n(휴지통에서 복원할 수 있습니다)"
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        # 열린 탭의 zip 핸들을 먼저 닫아야 Windows 에서 파일 삭제가 막히지 않는다
+        self.comics_deleted.emit([c["id"] for c in items])
+        ok_paths, failed = [], []
+        for c in items:
+            try:
+                move_to_trash(c["path"])
+                ok_paths.append(c["path"])
+            except OSError as e:
+                failed.append(f"{c['title']}: {e}")
+        if ok_paths:
+            self._on_trashed_paths(ok_paths)
+            self.status_message.emit(f"{len(ok_paths)}권을 휴지통으로 보냈습니다")
+        if failed:
+            QMessageBox.warning(self, "일부 삭제 실패", "\n".join(failed[:5]))
+
+    def find_duplicates(self):
+        from .fileops import DuplicatesDialog
+        dlg = DuplicatesDialog(
+            "comic",
+            self.model.rows,
+            self._on_trashed_paths,
+            self,
+            on_before_trash=lambda items: self.comics_deleted.emit([c["id"] for c in items]),
+        )
+        dlg.exec()
 
     def _table_clicked(self, idx):
         if idx.column() == COL_FAV:
@@ -1061,14 +1328,31 @@ class LibraryWidget(QWidget):
         self.status_message.emit(f"{len(items_upd)}권의 작가/작품 정보를 바꿨습니다")
 
     # ── 태그 & 플레이리스트 ──────────────────────────
+    def _sync_all_tags_from_db(self):
+        tmap = self.db.tags_map("comic")
+        for c in self.model.rows:
+            fresh = tmap.get(c["id"], [])
+            if c.get("_tags") != fresh:
+                self.model.update(c["id"], _tags=fresh)
+        self._rebuild_sidebar()
+
     def edit_tags(self, items: list[dict] | None = None):
         from .tag_dialog import TagEditDialog
         items = items or self._selected()
         if not items:
             return
         header = items[0]["title"] if len(items) == 1 else f"선택한 {len(items)}권"
-        dlg = TagEditDialog(header, [c.get("_tags") or [] for c in items], self.db.all_tags(), self)
-        if not dlg.exec():
+        dlg = TagEditDialog(
+            header,
+            [c.get("_tags") or [] for c in items],
+            self.db.all_tags(),
+            self,
+            on_delete_tag=lambda name: self.db.delete_tag(name, None),
+        )
+        accepted = bool(dlg.exec())
+        if dlg.deleted_tags:
+            self._sync_all_tags_from_db()
+        if not accepted:
             return
         to_add, to_rem = dlg.result_diff()
         if not to_add and not to_rem:
@@ -1080,6 +1364,38 @@ class LibraryWidget(QWidget):
             self.model.update(cid, _tags=tmap.get(cid, []))
         self._rebuild_sidebar()
         self.status_message.emit(f"{len(ids)}권의 태그를 업데이트했습니다")
+
+    def _group_context_menu(self, pos: QPoint):
+        if self._group_mode() != "tag":
+            return
+        item = self.group_list.itemAt(pos)
+        data = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not data or data[0] != "group" or not data[1]:
+            return
+        tag = data[1]
+        m = QMenu(self)
+        m.addAction("태그 이름 바꾸기…", lambda: self._rename_tag(tag))
+        m.addAction("태그 삭제", lambda: self._delete_tag(tag))
+        m.exec(self.group_list.viewport().mapToGlobal(pos))
+
+    def _rename_tag(self, old_name: str):
+        new_name, ok = QInputDialog.getText(self, "태그 이름 변경", "새 태그 이름:", text=old_name)
+        new_name = new_name.strip().lstrip("#").strip()
+        if not ok or not new_name or new_name == old_name:
+            return
+        self.db.rename_tag(old_name, new_name)
+        if self._cur_side_key == ("group", old_name):
+            self._cur_side_key = ("group", new_name)
+        self._sync_all_tags_from_db()
+        self.status_message.emit(f"태그 '{old_name}' → '{new_name}'")
+
+    def _delete_tag(self, name: str):
+        ans = QMessageBox.question(self, "태그 삭제", f"'{name}' 태그를 모든 만화에서 삭제할까요?")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.db.delete_tag(name, "comic")
+        self._sync_all_tags_from_db()
+        self.status_message.emit(f"'{name}' 태그를 삭제했습니다")
 
     def create_playlist(self, initial_items: list[dict] | None = None) -> int | None:
         name, ok = QInputDialog.getText(self, "새 플레이리스트", "플레이리스트 이름:")
@@ -1097,11 +1413,8 @@ class LibraryWidget(QWidget):
         return pid
 
     def _select_playlist(self, pid: int):
-        for i in range(self.sidebar.count()):
-            it = self.sidebar.item(i)
-            if it.data(Qt.ItemDataRole.UserRole) == ("playlist", pid):
-                self.sidebar.setCurrentItem(it)
-                return
+        self._cur_side_key = ("playlist", pid)
+        self._restore_side_selection()
 
     def _add_items_to_playlist(self, pid: int, items: list[dict]):
         p = self._playlists.get(pid)
@@ -1159,7 +1472,7 @@ class LibraryWidget(QWidget):
             self.status_message.emit(f"'{p['name']}' 플레이리스트를 삭제했습니다")
 
     def _sidebar_context_menu(self, pos: QPoint):
-        item = self.sidebar.itemAt(pos)
+        item = self.pl_list.itemAt(pos)
         data = item.data(Qt.ItemDataRole.UserRole) if item else None
         m = QMenu(self)
         if data and data[0] == "playlist":
@@ -1170,7 +1483,7 @@ class LibraryWidget(QWidget):
             m.addAction("삭제", lambda: self.delete_playlist(pid))
             m.addSeparator()
         m.addAction("새 플레이리스트 만들기…", lambda: self.create_playlist())
-        m.exec(self.sidebar.viewport().mapToGlobal(pos))
+        m.exec(self.pl_list.viewport().mapToGlobal(pos))
 
     def _context_menu(self, pos: QPoint):
         view = self.sender()
@@ -1185,6 +1498,12 @@ class LibraryWidget(QWidget):
                     lambda: self.open_requested.emit(c, False, pl_ctx))
         if c["last_read"]:
             m.addAction("처음부터 읽기", lambda: self.open_requested.emit(c, True, pl_ctx))
+        if len(targets) > 1:
+            m.addAction(f"선택한 {len(targets)}권 새 탭으로 열기",
+                        lambda: [self.open_background_requested.emit(x, pl_ctx) for x in targets])
+        else:
+            m.addAction("새 탭으로 열기 (백그라운드)",
+                        lambda: self.open_background_requested.emit(c, pl_ctx))
         m.addSeparator()
         m.addAction("즐겨찾기 해제" if c["favorite"] else "★ 즐겨찾기 추가", lambda: self.toggle_favorite(c))
         m.addAction(f"태그 편집…  ({len(targets)}권)\tCtrl+T", lambda: self.edit_tags(targets))
@@ -1212,15 +1531,15 @@ class LibraryWidget(QWidget):
         m.addSeparator()
         target = c["path"] if c["kind"] == "folder" else os.path.dirname(c["path"])
         m.addAction("파일 위치 열기", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
+        m.addAction(f"휴지통으로 삭제…  ({len(targets)}권)\tDel", lambda: self.trash_selected(targets))
         m.exec(view.viewport().mapToGlobal(pos))
 
     def _jump_group(self, mode, value):
         self.group_combo.setCurrentIndex(self.group_combo.findData(mode))
-        for i in range(self.sidebar.count()):
-            it = self.sidebar.item(i)
-            if it.data(Qt.ItemDataRole.UserRole) == ("group", value):
-                self.sidebar.setCurrentItem(it)
-                return
+        if self.min2_btn.isChecked() and self._cached_groups.get(value, 0) < 2:
+            self.min2_btn.setChecked(False)
+        self._cur_side_key = ("group", value)
+        self._restore_side_selection()
 
     def _reset_progress(self, c):
         self.db.reset_progress(c["id"])
@@ -1254,6 +1573,7 @@ class LibraryWidget(QWidget):
     def _fill_roots_menu(self):
         self.roots_menu.clear()
         self.roots_menu.addAction("폴더 추가…", self.add_folder)
+        self.roots_menu.addAction("중복 의심 만화 찾기…\tCtrl+Shift+D", self.find_duplicates)
         roots = self.db.roots()
         if roots:
             self.roots_menu.addSeparator()

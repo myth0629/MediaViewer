@@ -26,30 +26,46 @@ QDialog {
     background: #171a20;
 }
 
-/* ── 메인 상단 탭 ── */
-QTabWidget#mainTabs::pane { border: none; background: #13151a; }
-QTabWidget#mainTabs > QTabBar {
+/* ── 메인 상단 탭 (브라우저형 멀티 탭) ── */
+QFrame#mainTabStrip {
     background: #121419;
     border-bottom: 1px solid #252a35;
 }
-QTabWidget#mainTabs > QTabBar::tab {
+QTabBar#mainTabBar {
+    background: transparent;
+    border: none;
+    qproperty-drawBase: 0;
+}
+QTabBar#mainTabBar::tab {
     background: transparent;
     color: #8c94a3;
-    padding: 10px 22px;
-    margin: 0 2px;
+    padding: 9px 14px 9px 16px;
+    margin: 0 1px;
     border: none;
     border-bottom: 2px solid transparent;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
+    max-width: 220px;
 }
-QTabWidget#mainTabs > QTabBar::tab:selected {
+QTabBar#mainTabBar::tab:selected {
     color: #f4f6fa;
+    background: rgba(255, 255, 255, 0.035);
     font-weight: 600;
     border-bottom: 2px solid #e8a33d;
 }
-QTabWidget#mainTabs > QTabBar::tab:hover:!selected {
+QTabBar#mainTabBar::tab:hover:!selected {
     color: #d6dbe4;
-    background: rgba(255, 255, 255, 0.03);
+    background: rgba(255, 255, 255, 0.025);
+}
+QToolButton#tabCloseBtn {
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 0px;
+    margin-left: 2px;
+}
+QToolButton#tabCloseBtn:hover {
+    background: rgba(255, 255, 255, 0.12);
 }
 
 /* ── 다이얼로그 내부 탭 ── */
@@ -288,20 +304,78 @@ QProgressBar::chunk {
 /* ── 사이드바 ── */
 QWidget#sidebarContainer {
     background: #191c22;
-    border-right: 1px solid #252a35;
 }
 QListWidget#sidebar {
-    background: #191c22;
+    background: transparent;
     border: none;
     outline: none;
-    padding: 4px 0 8px 0;
+    padding: 2px 0;
 }
-QListWidget#sidebar[bordered="true"] {
-    border-right: 1px solid #252a35;
+QLabel#sideSection {
+    color: #747d8d;
+    font-size: 11px;
+    font-weight: 600;
+    padding-left: 4px;
+}
+QFrame#sideDivider {
+    background: #252a35;
+    max-height: 1px;
+    min-height: 1px;
+}
+QLineEdit#sideFilter {
+    background: #14171d;
+    border: 1px solid #262c38;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 20px;
+    font-size: 12px;
+}
+QLineEdit#sideFilter:focus {
+    border-color: #e8a33d;
+}
+QToolButton#sideChip {
+    background: #20242d;
+    color: #8c94a3;
+    border: 1px solid #2c3240;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11.5px;
+}
+QToolButton#sideChip:hover {
+    color: #dfe4ec;
+    border-color: #3f4759;
+}
+QToolButton#sideChip:checked {
+    background: rgba(232, 163, 61, 0.16);
+    border-color: rgba(232, 163, 61, 0.42);
+    color: #f2b75c;
+    font-weight: 600;
+}
+QToolButton#sideIconBtn {
+    padding: 0px;
+    border-radius: 5px;
+}
+QPushButton#sideFooterLink {
+    background: transparent;
+    border: none;
+    color: #747d8d;
+    font-size: 11.5px;
+    padding: 5px 8px;
+    text-align: left;
+}
+QPushButton#sideFooterLink:hover {
+    color: #e8a33d;
+}
+QSplitter::handle:horizontal {
+    background: #252a35;
+    width: 1px;
+}
+QSplitter::handle:horizontal:hover {
+    background: #e8a33d;
 }
 
 /* ── 테이블 & 격자 ── */
-QTableView, QTableWidget {
+QTableView, QTableWidget, QTreeWidget {
     background: #13151a;
     alternate-background-color: #171a21;
     border: none;
@@ -309,6 +383,13 @@ QTableView, QTableWidget {
     selection-background-color: #253144;
     selection-color: #f4f6fa;
     outline: none;
+}
+QTreeWidget {
+    border: 1px solid #282d38;
+    border-radius: 8px;
+}
+QTreeWidget::item {
+    padding: 4px 4px;
 }
 QTableView::item, QTableWidget::item {
     padding: 0 6px;

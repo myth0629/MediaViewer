@@ -186,6 +186,18 @@ def test_db_tags_and_playlists(tmp_path):
         assert "컬러" not in db.all_tags()
         assert db.tags_map("comic")[c_ids[0]] == ["액션"]
 
+        # 태그 이름 변경(병합 포함) 및 일괄 삭제
+        db.set_item_tags("comic", [c_ids[2]], ["명작"])
+        db.rename_tag("명작", "액션")
+        assert "명작" not in db.all_tags()
+        assert db.tags_map("comic")[c_ids[2]] == ["액션"]
+
+        db.delete_tag("액션", "comic")
+        assert "액션" not in db.all_tags("comic")
+        assert "액션" in db.all_tags("video")   # 영상 태그는 유지됨
+        db.delete_tag("액션", None)
+        assert "액션" not in db.all_tags()
+
         # 플레이리스트 생성/추가/순서 이동/제거/삭제
         pid = db.create_playlist("comic", "정주행")
         assert db.add_to_playlist(pid, [c_ids[0], c_ids[1], c_ids[2], c_ids[0]]) == 3
@@ -211,3 +223,45 @@ def test_db_tags_and_playlists(tmp_path):
         assert db.playlists("comic") == []
     finally:
         db.close()
+
+
+def test_bookmarks_and_duplicates(tmp_path):
+    from mangaviewer.db import Database
+    from mangaviewer.fileops import find_comic_duplicates, find_video_duplicates
+
+    db = Database(str(tmp_path / "bm.db"))
+    try:
+        db.upsert("/a.cbz", "/", "a", "", "zip", 30, 1.0)
+        db.commit()
+        cid = db.get_by_path("/a.cbz")["id"]
+        assert db.toggle_bookmark(cid, 12) is True
+        assert db.toggle_bookmark(cid, 3) is True
+        assert [b["page"] for b in db.bookmarks(cid)] == [3, 12]
+        assert db.toggle_bookmark(cid, 3) is False
+        assert [b["page"] for b in db.bookmarks(cid)] == [12]
+        db.clear_bookmarks(cid)
+        assert db.bookmarks(cid) == []
+    finally:
+        db.close()
+
+    comics = [
+        {"id": 1, "title": "1_5 no Renai Kanjou", "work": "1_5 no Renai Kanjou", "volume": None, "path": "/1.cbz", "page_count": 20},
+        {"id": 2, "title": "1 / 5 no Renai Kanjou", "work": "1 / 5 no Renai Kanjou", "volume": None, "path": "/2.cbz", "page_count": 20},
+        {"id": 3, "title": "[작가] 원피스 01권 [고화질]", "work": "원피스", "volume": 1.0, "path": "/3.cbz", "page_count": 200},
+        {"id": 4, "title": "원피스 1권", "work": "원피스", "volume": 1.0, "path": "/4.cbz", "page_count": 190},
+        {"id": 5, "title": "원피스 2권", "work": "원피스", "volume": 2.0, "path": "/5.cbz", "page_count": 195},
+    ]
+    c_groups = find_comic_duplicates(comics)
+    assert len(c_groups) == 2
+    grouped_ids = [sorted(c["id"] for c in g[1]) for g in c_groups]
+    assert [1, 2] in grouped_ids and [3, 4] in grouped_ids
+
+    videos = [
+        {"id": 1, "title": "Demo_Clip [1080p]", "size": 5_000_000, "duration": 60.0, "path": "/a.mp4"},
+        {"id": 2, "title": "Demo Clip", "size": 4_500_000, "duration": 60.0, "path": "/b.mp4"},
+        {"id": 3, "title": "Completely Different Name", "size": 5_000_000, "duration": 60.2, "path": "/c.mp4"},
+        {"id": 4, "title": "Unique Video", "size": 9_000_000, "duration": 120.0, "path": "/d.mp4"},
+    ]
+    v_groups = find_video_duplicates(videos)
+    assert len(v_groups) == 1
+    assert sorted(v["id"] for v in v_groups[0][1]) == [1, 2, 3]

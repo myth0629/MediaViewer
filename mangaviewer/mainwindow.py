@@ -1,5 +1,12 @@
-from PySide6.QtCore import QByteArray, QSize, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QTabWidget
+"""메인 윈도우: 브라우저형 멀티 탭(만화·영상 고정 탭 + 열린 만화 탭들), 전체 화면, 업데이터 연결."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QMainWindow, QMenu,
+                               QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import icons, theme
 from .config import Settings
@@ -11,6 +18,30 @@ from .scanner import Scanner
 from .settings_dialog import SettingsDialog
 from .updater import ReleaseInfo, UpdateChecker, UpdateDialog, is_newer
 from .videos import VideoLibraryWidget
+
+PINNED_COUNT = 2   # 0: 만화, 1: 영상
+
+
+@dataclass
+class ReaderTabState:
+    comic: dict
+    page: int
+    zoom: float = 1.0
+    playlist: list[dict] | None = None
+    counted: bool = False
+
+
+class BrowserTabBar(QTabBar):
+    middle_clicked = Signal(int)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.MiddleButton:
+            idx = self.tabAt(e.position().toPoint())
+            if idx >= PINNED_COUNT:
+                self.middle_clicked.emit(idx)
+                e.accept()
+                return
+        super().mouseReleaseEvent(e)
 
 
 class MainWindow(QMainWindow):
@@ -29,23 +60,69 @@ class MainWindow(QMainWindow):
         self._latest_release: ReleaseInfo | None = None
         self._update_checker: UpdateChecker | None = None
 
+        # 멀티 만화 탭 상태 (단일 ReaderWidget 공유 → 메모리·CUDA 안전)
+        self._next_tab_id = 1
+        self._comic_tabs: dict[int, ReaderTabState] = {}
+        self._active_tab_id: int | None = None   # 현재 보고 있는 만화 탭 id
+        self._loaded_tab_id: int | None = None   # ReaderWidget 에 현재 로드된 탭 id
+
         self.library = LibraryWidget(self.db, self.settings)
         self.videos = VideoLibraryWidget(self.db, self.settings)
         self.reader = ReaderWidget(self.db, self.settings, self.worker)
-        self.tabs = QTabWidget(objectName="mainTabs")
-        self.tabs.setDocumentMode(True)
-        self.tabs.setIconSize(QSize(16, 16))
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.addTab(self.library, icons.icon("book"), "만화")
-        self.tabs.addTab(self.videos, icons.icon("film"), "영상")
-        self.tabs.setCurrentIndex(self.settings.last_tab if self.settings.last_tab in (0, 1) else 0)
-        self.tabs.currentChanged.connect(lambda i: setattr(self.settings, "last_tab", i))
+
+        # 상단 브라우저형 탭 스트립
+        self.tab_strip = QFrame(objectName="mainTabStrip")
+        ts_lay = QHBoxLayout(self.tab_strip)
+        ts_lay.setContentsMargins(6, 0, 6, 0)
+        ts_lay.setSpacing(0)
+        self.tab_bar = BrowserTabBar(objectName="mainTabBar")
+        self.tab_bar.setDrawBase(False)
+        self.tab_bar.setExpanding(False)
+        self.tab_bar.setUsesScrollButtons(True)
+        self.tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tab_bar.setIconSize(QSize(15, 15))
+        self.tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tab_bar.customContextMenuRequested.connect(self._tab_context_menu)
+        self.tab_bar.middle_clicked.connect(self._close_tab_at)
+
+        idx_c = self.tab_bar.addTab(icons.icon("book"), "만화")
+        self.tab_bar.setTabData(idx_c, ("fixed", "comics"))
+        idx_v = self.tab_bar.addTab(icons.icon("film"), "영상")
+        self.tab_bar.setTabData(idx_v, ("fixed", "videos"))
+        ts_lay.addWidget(self.tab_bar, 1)
+
         self.stack = QStackedWidget()
-        self.stack.addWidget(self.tabs)
+        self.stack.addWidget(self.library)
+        self.stack.addWidget(self.videos)
         self.stack.addWidget(self.reader)
-        self.setCentralWidget(self.stack)
+
+        root = QWidget()
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addWidget(self.tab_strip)
+        rl.addWidget(self.stack, 1)
+        self.setCentralWidget(root)
+
+        init_tab = self.settings.last_tab if self.settings.last_tab in (0, 1) else 0
+        self.tab_bar.setCurrentIndex(init_tab)
+        self.stack.setCurrentWidget(self.library if init_tab == 0 else self.videos)
+        self.tab_bar.currentChanged.connect(self._on_tab_changed)
+
+        # 단축키 (브라우저 스타일 탭 탐색/닫기 + 단축키 안내)
+        QShortcut(QKeySequence("Ctrl+W"), self, self.close_current_tab)
+        QShortcut(QKeySequence("Ctrl+Tab"), self, lambda: self._cycle_tab(+1))
+        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, lambda: self._cycle_tab(-1))
+        QShortcut(QKeySequence(Qt.Key.Key_F1), self, self.open_help)
+        QShortcut(QKeySequence("?"), self, self._open_help_if_not_typing)
+        for n in range(1, 10):
+            QShortcut(QKeySequence(f"Ctrl+{n}"), self, lambda i=n - 1: self._jump_tab(i))
 
         self.library.open_requested.connect(self.open_comic)
+        self.library.open_background_requested.connect(
+            lambda comic, pl: self.open_comic(comic, False, playlist=pl, activate=False)
+        )
+        self.library.comics_deleted.connect(self._on_comics_deleted)
         self.library.status_message.connect(lambda m: self.statusBar().showMessage(m, 4000))
         self.library.rescan_requested.connect(self.rescan)
         self.library.roots_changed.connect(self.rescan)
@@ -55,6 +132,7 @@ class MainWindow(QMainWindow):
         self.videos.settings_requested.connect(self.open_settings)
         self.videos.update_requested.connect(self.open_updater)
         self.reader.closed.connect(self.show_library)
+        self.reader.comic_changed.connect(self._on_reader_comic_changed)
         self.reader.progress_saved.connect(self.library.on_progress)
         self.reader.read_count_changed.connect(self.library.on_read_count_changed)
         self.reader.favorite_changed.connect(self.library.on_favorite_changed)
@@ -95,31 +173,272 @@ class MainWindow(QMainWindow):
 
     def _scan_done(self, changed):
         self.library.refresh_counts()
-        # 스캔이 끝나면 표지를 뒤에서 조용히 미리 만들어 둔다 (이미 있으면 건너뜀)
         self.library.model.loader.prewarm(list(self.library.model.rows))
         n = len(self.library.model.rows)
         self.statusBar().showMessage(f"만화 {n}권" + (f" · {changed}건 갱신" if changed else ""), 5000)
 
-    def open_comic(self, comic, from_start, playlist=None):
+    # ── 멀티 탭 관리 ──────────────────────────────────
+    @staticmethod
+    def _tab_label(comic: dict) -> str:
+        return comic.get("_disp") or comic.get("title") or "만화"
+
+    @staticmethod
+    def _tab_tooltip(comic: dict, page: int | None = None) -> str:
+        title = comic.get("title") or ""
+        parts = [title]
+        if comic.get("author"):
+            parts.append(comic["author"])
+        if page is not None and comic.get("page_count"):
+            parts.append(f"{page + 1} / {comic['page_count']}쪽")
+        return "  ·  ".join(p for p in parts if p)
+
+    def _find_tab_index(self, tab_id: int) -> int:
+        for i in range(PINNED_COUNT, self.tab_bar.count()):
+            if self.tab_bar.tabData(i) == ("comic", tab_id):
+                return i
+        return -1
+
+    def _find_comic_tab(self, comic_id: int) -> tuple[int, int] | None:
+        for i in range(PINNED_COUNT, self.tab_bar.count()):
+            data = self.tab_bar.tabData(i)
+            if data and data[0] == "comic":
+                st = self._comic_tabs.get(data[1])
+                if st and st.comic["id"] == comic_id:
+                    return i, data[1]
+        return None
+
+    def _save_active_reader_state(self):
+        if self._active_tab_id is not None and self._loaded_tab_id == self._active_tab_id:
+            st = self._comic_tabs.get(self._active_tab_id)
+            if st and self.reader.comic:
+                self.reader.save_progress()
+                self.reader.stop_slideshow(quiet=True)
+                st.comic = dict(self.reader.comic)
+                st.page = self.reader.page
+                st.zoom = self.reader.zoom
+                st.playlist = self.reader.playlist
+                idx = self._find_tab_index(self._active_tab_id)
+                if idx >= 0:
+                    self.tab_bar.setTabToolTip(idx, self._tab_tooltip(st.comic, st.page))
+
+    def open_comic(self, comic, from_start=False, playlist=None, activate=True):
+        existing = self._find_comic_tab(comic["id"])
+        if existing is not None:
+            idx, tid = existing
+            st = self._comic_tabs[tid]
+            if playlist is not None:
+                st.playlist = list(playlist)
+            if from_start:
+                st.page = 0
+                if self._loaded_tab_id == tid:
+                    self.reader.goto_page(0)
+            if activate:
+                if self.tab_bar.currentIndex() == idx:
+                    self.stack.setCurrentWidget(self.reader)
+                    self.reader.setFocus()
+                else:
+                    self.tab_bar.setCurrentIndex(idx)
+                if self.settings.extra.get("fullscreen_on_open") and not self.isFullScreen():
+                    self.toggle_fullscreen()
+            else:
+                self.statusBar().showMessage(f"이미 열린 탭입니다: {self._tab_label(comic)}", 3000)
+            return
+
+        n = comic.get("page_count") or 0
+        done = bool(comic.get("last_read")) and n > 0 and comic.get("last_page", 0) >= n - 1
+        start = 0 if (from_start or done) else int(comic.get("last_page") or 0)
+        if n > 0:
+            start = max(0, min(start, n - 1))
+
+        tid = self._next_tab_id
+        self._next_tab_id += 1
+        st = ReaderTabState(
+            comic=dict(comic),
+            page=start,
+            zoom=1.0,
+            playlist=list(playlist) if playlist else None,
+            counted=False,
+        )
+        self._comic_tabs[tid] = st
+
+        idx = self.tab_bar.addTab(self._tab_label(comic))
+        self.tab_bar.setTabData(idx, ("comic", tid))
+        self.tab_bar.setTabToolTip(idx, self._tab_tooltip(comic, start))
+        close_btn = QToolButton(objectName="tabCloseBtn")
+        close_btn.setIcon(icons.icon("close", "#7b8494", "#f4f6fa", 11))
+        close_btn.setIconSize(QSize(11, 11))
+        close_btn.setFixedSize(18, 18)
+        close_btn.setToolTip("탭 닫기 (Ctrl+W)")
+        close_btn.clicked.connect(lambda _=False, t=tid: self.close_tab_by_id(t))
+        self.tab_bar.setTabButton(idx, QTabBar.ButtonPosition.RightSide, close_btn)
+
+        if activate:
+            self.tab_bar.setCurrentIndex(idx)
+            if self.settings.extra.get("fullscreen_on_open") and not self.isFullScreen():
+                self.toggle_fullscreen()
+        else:
+            self.statusBar().showMessage(f"새 탭에 열림: {self._tab_label(comic)}", 3000)
+
+    def _on_tab_changed(self, idx: int):
+        self._save_active_reader_state()
+        if idx < 0:
+            return
+        data = self.tab_bar.tabData(idx)
+        if not data:
+            return
+        kind, key = data
+        if kind == "fixed":
+            self._active_tab_id = None
+            if self.isFullScreen():
+                self.toggle_fullscreen()
+            if key == "comics":
+                self.settings.last_tab = 0
+                self.stack.setCurrentWidget(self.library)
+                self.library.refresh_counts()
+            else:
+                self.settings.last_tab = 1
+                self.stack.setCurrentWidget(self.videos)
+            return
+
+        tid = key
+        st = self._comic_tabs.get(tid)
+        if not st:
+            return
+        self._active_tab_id = tid
         self.stack.setCurrentWidget(self.reader)
-        self.reader.open_comic(comic, from_start, playlist=playlist)
-        if self.settings.extra.get("fullscreen_on_open"):
-            self.toggle_fullscreen()
+        if self._loaded_tab_id != tid:
+            self._loaded_tab_id = tid
+            fresh = self.db.get(st.comic["id"]) or st.comic
+            if "_disp" in st.comic and "_disp" not in fresh:
+                fresh["_disp"] = st.comic["_disp"]
+            count_read = not st.counted
+            st.counted = True
+            self.reader.open_comic(
+                fresh, start=st.page, playlist=st.playlist, count_read=count_read, zoom=st.zoom
+            )
+        self.reader.setFocus()
+
+    def _on_reader_comic_changed(self, comic: dict):
+        if self._loaded_tab_id is None:
+            return
+        st = self._comic_tabs.get(self._loaded_tab_id)
+        if not st:
+            return
+        disp = self.library.model.comic(comic["id"])
+        if disp and "_disp" in disp:
+            comic = dict(comic, _disp=disp["_disp"])
+        st.comic = dict(comic)
+        st.page = self.reader.page
+        idx = self._find_tab_index(self._loaded_tab_id)
+        if idx >= 0:
+            self.tab_bar.setTabText(idx, self._tab_label(comic))
+            self.tab_bar.setTabToolTip(idx, self._tab_tooltip(comic, st.page))
+
+    def _close_tab_at(self, idx: int):
+        if idx < PINNED_COUNT or idx >= self.tab_bar.count():
+            return
+        data = self.tab_bar.tabData(idx)
+        if data and data[0] == "comic":
+            self.close_tab_by_id(data[1])
+
+    def close_tab_by_id(self, tab_id: int):
+        idx = self._find_tab_index(tab_id)
+        if idx < 0:
+            return
+        was_current = (self.tab_bar.currentIndex() == idx)
+        if self._loaded_tab_id == tab_id:
+            self.reader.save_progress()
+            self.reader.release()
+            self._loaded_tab_id = None
+        if self._active_tab_id == tab_id:
+            self._active_tab_id = None
+        self._comic_tabs.pop(tab_id, None)
+
+        # 마지막 만화 탭을 닫을 때 '영상' 탭이 아닌 '만화' 탭(0)으로 자연스럽게 복귀
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.removeTab(idx)
+        if was_current:
+            if self.tab_bar.count() <= PINNED_COUNT:
+                target = 0
+            else:
+                target = min(idx, self.tab_bar.count() - 1)
+                if target < PINNED_COUNT:
+                    target = PINNED_COUNT
+            self.tab_bar.setCurrentIndex(target)
+        self.tab_bar.blockSignals(False)
+        if was_current:
+            self._on_tab_changed(self.tab_bar.currentIndex())
+
+    def close_current_tab(self):
+        idx = self.tab_bar.currentIndex()
+        if idx >= PINNED_COUNT:
+            self._close_tab_at(idx)
+
+    def close_other_comic_tabs(self, keep_tab_id: int):
+        to_close = [tid for tid in list(self._comic_tabs) if tid != keep_tab_id]
+        for tid in to_close:
+            self.close_tab_by_id(tid)
+
+    def close_all_comic_tabs(self):
+        for tid in list(self._comic_tabs):
+            self.close_tab_by_id(tid)
+
+    def _on_comics_deleted(self, comic_ids: list[int]):
+        gone = set(comic_ids)
+        for tid, st in list(self._comic_tabs.items()):
+            if st.comic["id"] in gone:
+                self.close_tab_by_id(tid)
+
+    def _open_help_if_not_typing(self):
+        from PySide6.QtWidgets import QLineEdit, QPlainTextEdit
+        if isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit)):
+            return
+        self.open_help()
+
+    def open_help(self):
+        from .help_dialog import HelpDialog
+        HelpDialog(self).exec()
+
+    def _cycle_tab(self, step: int):
+        n = self.tab_bar.count()
+        if n > 1:
+            self.tab_bar.setCurrentIndex((self.tab_bar.currentIndex() + step) % n)
+
+    def _jump_tab(self, idx: int):
+        if 0 <= idx < self.tab_bar.count():
+            self.tab_bar.setCurrentIndex(idx)
+
+    def _tab_context_menu(self, pos: QPoint):
+        idx = self.tab_bar.tabAt(pos)
+        if idx < PINNED_COUNT:
+            return
+        data = self.tab_bar.tabData(idx)
+        if not data or data[0] != "comic":
+            return
+        tid = data[1]
+        m = QMenu(self)
+        m.addAction("탭 닫기\tCtrl+W", lambda: self.close_tab_by_id(tid))
+        if len(self._comic_tabs) > 1:
+            m.addAction("다른 만화 탭 모두 닫기", lambda: self.close_other_comic_tabs(tid))
+        m.addAction("모든 만화 탭 닫기", self.close_all_comic_tabs)
+        m.exec(self.tab_bar.mapToGlobal(pos))
 
     def show_library(self):
+        """리더에서 '← 서재' 또는 Esc: 열린 만화 탭은 유지한 채 서재 탭으로 전환."""
         if self.isFullScreen():
             self.toggle_fullscreen()
-        self.stack.setCurrentWidget(self.tabs)
-        self.library.refresh_counts()
+        self.tab_bar.setCurrentIndex(0)
         self.library.grid.setFocus()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
+            self.tab_strip.show()
             self.statusBar().show()
             self.reader.set_fullscreen(False)
         else:
             self.showFullScreen()
+            self.tab_strip.hide()
             self.statusBar().hide()
             self.reader.set_fullscreen(True)
         self.reader.setFocus()
@@ -127,6 +446,7 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         dlg = SettingsDialog(self.settings, self.upscale_status, self.vsr_qualities, self)
         dlg.update_requested.connect(self.open_updater)
+        dlg.help_requested.connect(self.open_help)
         if dlg.exec():
             if dlg.apply(self.settings):
                 self.upscale_status = "업스케일러 다시 준비 중…"
@@ -145,7 +465,7 @@ class MainWindow(QMainWindow):
         self.library.set_update_available(info.tag)
         self.videos.set_update_available(info.tag)
         self.statusBar().showMessage(
-            f"새 버전 {info.tag} 이 출시되었습니다 · 상단 '⬆ 업데이트' 버튼으로 설치할 수 있습니다", 10000
+            f"새 버전 {info.tag} 이 출시되었습니다 · 상단 '업데이트' 버튼으로 설치할 수 있습니다", 10000
         )
 
     def open_updater(self):
@@ -169,6 +489,7 @@ class MainWindow(QMainWindow):
                 self._update_checker.found.disconnect()
             except RuntimeError:
                 pass
+        self._save_active_reader_state()
         self.reader.save_progress()
         if self.scanner:
             self.scanner.stop()

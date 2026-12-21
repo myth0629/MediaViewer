@@ -108,6 +108,7 @@ class PageCanvas(QWidget):
 
 class ReaderWidget(QWidget):
     closed = Signal()
+    comic_changed = Signal(dict)            # 권이 바뀌었을 때 (탭 제목 갱신용)
     progress_saved = Signal(int, int)       # comic_id, page
     read_count_changed = Signal(int, int)   # comic_id, read_count
     favorite_changed = Signal(int, bool)
@@ -122,6 +123,8 @@ class ReaderWidget(QWidget):
 
         self.comic: dict | None = None
         self.playlist: list[dict] | None = None
+        self._bookmarks: set[int] = set()
+        self._count_next_open = True
         self.token = -1
         self.sizes: list[tuple[int, int]] = []
         self.spreads: list[list[int]] = []
@@ -180,6 +183,13 @@ class ReaderWidget(QWidget):
         self.slide_menu.aboutToShow.connect(self._fill_slide_menu)
         self.slide_btn.setMenu(self.slide_menu)
         tl.addWidget(self.slide_btn)
+        self.bm_btn = self._btn("", self.toggle_bookmark, "현재 쪽 북마크 (B)  ·  목록 (Shift+B)",
+                                icon_name="bookmark")
+        self.bm_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.bm_menu = QMenu(self)
+        self.bm_menu.aboutToShow.connect(self._fill_bookmark_menu)
+        self.bm_btn.setMenu(self.bm_menu)
+        tl.addWidget(self.bm_btn)
         self.fav_btn = self._btn("", self.toggle_favorite, "즐겨찾기 (S)", icon_name="star")
         tl.addWidget(self.fav_btn)
         tl.addWidget(self._btn("", self.fullscreen_requested.emit,
@@ -277,11 +287,14 @@ class ReaderWidget(QWidget):
         return b
 
     # ── 열기 / 닫기 ────────────────────────────────────
-    def open_comic(self, comic: dict, from_start=False, start: int | None = None, playlist=_KEEP_PLAYLIST):
+    def open_comic(self, comic: dict, from_start=False, start: int | None = None,
+                   playlist=_KEEP_PLAYLIST, count_read: bool = True, zoom: float = 1.0):
         self.save_progress()
         if playlist is not _KEEP_PLAYLIST:
             self.playlist = list(playlist) if playlist else None
         self.comic = dict(comic)
+        self._bookmarks = {b["page"] for b in self.db.bookmarks(comic["id"])}
+        self._count_next_open = count_read
         n = comic["page_count"]
         if start is None:
             done = comic.get("last_read") and comic["last_page"] >= n - 1
@@ -292,7 +305,7 @@ class ReaderWidget(QWidget):
         self.decoded.clear()
         self.rendered.clear()
         self.page = start
-        self.zoom = 1.0
+        self.zoom = max(0.2, min(5.0, float(zoom)))
         self._pending_volume = None
         self.token = self.worker.open(comic["path"], start)
         self.title.setText(comic["title"] + (f"   ·   {comic['series']}" if comic["series"] else ""))
@@ -300,11 +313,12 @@ class ReaderWidget(QWidget):
         self.cur_spread = self.spread_of[self.page] if self.spread_of else 0
         self.relayout(scroll_to="page")
         self._sync_controls()
+        self.comic_changed.emit(self.comic)
         self.setFocus()
 
     def close_reader(self):
         self.save_progress()
-        self.release()
+        self.stop_slideshow(quiet=True)
         self.closed.emit()
 
     def release(self):
@@ -312,6 +326,9 @@ class ReaderWidget(QWidget):
         self._sched_timer.stop()
         self.stop_slideshow(quiet=True)
         self.token = -1
+        self.comic = None
+        self._bookmarks.clear()
+        self.sizes = []
         self.worker.close()
         self.decoded.clear()
         self.rendered.clear()
@@ -331,7 +348,8 @@ class ReaderWidget(QWidget):
     def _on_opened(self, token, n):
         if token != self.token:
             return
-        if self.comic and n > 0:
+        if self.comic and n > 0 and self._count_next_open:
+            self._count_next_open = False
             self.db.increment_read_count(self.comic["id"])
             self.comic["read_count"] = self.comic.get("read_count", 0) + 1
             self.read_count_changed.emit(self.comic["id"], self.comic["read_count"])
@@ -581,6 +599,7 @@ class ReaderWidget(QWidget):
         pages = self.spreads[self.cur_spread] if self.s.page_mode == "double" and self.spreads else [page]
         label = "-".join(str(p + 1) for p in sorted(pages)) if self.s.page_mode == "double" else str(page + 1)
         self.page_label.setText(f"{label} / {len(self.sizes)}")
+        self._sync_bookmark_btn()
         if changed:
             self._save_timer.start()
             if self._slide_timer.isActive() and not self._slide_ticking:
@@ -767,6 +786,11 @@ class ReaderWidget(QWidget):
             self.toggle_upscale()
         elif k == K.Key_S:
             self.toggle_favorite()
+        elif k == K.Key_B:
+            if mod & Qt.KeyboardModifier.ShiftModifier:
+                self.show_bookmarks_menu()
+            else:
+                self.toggle_bookmark()
         elif k == K.Key_G:
             self.ask_goto()
         elif k == K.Key_P:
@@ -852,6 +876,54 @@ class ReaderWidget(QWidget):
         self.favorite_changed.emit(self.comic["id"], fav)
         self._sync_controls()
         self.show_toast("★ 즐겨찾기에 추가" if fav else "즐겨찾기에서 제거")
+
+    def _sync_bookmark_btn(self):
+        marked = self.page in self._bookmarks
+        self.bm_btn.setIcon(icons.icon("bookmark_filled", "#e8a33d") if marked else icons.icon("bookmark"))
+
+    def toggle_bookmark(self):
+        if not self.comic or not self.sizes:
+            return
+        added = self.db.toggle_bookmark(self.comic["id"], self.page)
+        if added:
+            self._bookmarks.add(self.page)
+        else:
+            self._bookmarks.discard(self.page)
+        self._sync_bookmark_btn()
+        self.show_toast(f"{self.page + 1}쪽 북마크 추가" if added else f"{self.page + 1}쪽 북마크 해제", 1500)
+
+    def show_bookmarks_menu(self):
+        if not self.comic:
+            return
+        pos = self.bm_btn.mapToGlobal(QPoint(0, self.bm_btn.height())) if self.top.isVisible() else \
+            self.mapToGlobal(QPoint(self.width() // 2, 60))
+        self._fill_bookmark_menu()
+        self.bm_menu.exec(pos)
+
+    def _fill_bookmark_menu(self):
+        self.bm_menu.clear()
+        if not self.comic:
+            return
+        marked = self.page in self._bookmarks
+        self.bm_menu.addAction(
+            f"{self.page + 1}쪽 북마크 해제\tB" if marked else f"{self.page + 1}쪽 북마크 추가\tB",
+            self.toggle_bookmark,
+        )
+        if self._bookmarks:
+            self.bm_menu.addSeparator()
+            for pg in sorted(self._bookmarks):
+                prefix = "• " if pg == self.page else "   "
+                self.bm_menu.addAction(f"{prefix}{pg + 1}쪽", lambda _=False, p=pg: self.goto_page(p))
+            self.bm_menu.addSeparator()
+            self.bm_menu.addAction("북마크 모두 지우기", self._clear_bookmarks)
+
+    def _clear_bookmarks(self):
+        if not self.comic:
+            return
+        self.db.clear_bookmarks(self.comic["id"])
+        self._bookmarks.clear()
+        self._sync_bookmark_btn()
+        self.show_toast("이 권의 북마크를 모두 지웠습니다", 1500)
 
     def ask_goto(self):
         if not self.sizes:
@@ -961,6 +1033,7 @@ class ReaderWidget(QWidget):
         self.slide_btn.setStyleSheet(f"color: {theme.ACCENT.name()};" if running else "")
         fav = bool(self.comic and self.comic["favorite"])
         self.fav_btn.setIcon(icons.icon("star_filled", "#e8a33d") if fav else icons.icon("star"))
+        self._sync_bookmark_btn()
         n = len(self.sizes)
         self.slider.blockSignals(True)
         self.slider.setRange(1, max(1, n))

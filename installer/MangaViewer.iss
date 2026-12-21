@@ -4,7 +4,7 @@
 ;   iscc /DAppVersion=0.1.0 installer\MangaViewer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 
 #define MyAppName "MediaViewer"

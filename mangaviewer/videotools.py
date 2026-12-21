@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image, ImageStat
 from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QImage
 
 from .db import Database
 from .thumbs import thumb_dir
@@ -20,6 +20,9 @@ VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v", "
               ".mts", ".mpg", ".mpeg", ".3gp", ".ogv", ".rmvb", ".asf", ".vob"}
 VTHUMB_W, VTHUMB_H = 640, 360
 AUTO_POSITIONS = (0.12, 0.28, 0.45, 0.62)   # 검은/흰 화면이면 다음 위치로
+STRIP_W, STRIP_H = 320, 180
+STRIP_POSITIONS = (0.10, 0.25, 0.40, 0.55, 0.70, 0.85)
+STRIP_COUNT = len(STRIP_POSITIONS)
 
 
 def is_video_name(name: str) -> bool:
@@ -95,6 +98,112 @@ def make_video_thumb(v: dict, out: Path) -> dict:
     img.save(tmp, "JPEG", quality=85)
     os.replace(tmp, out)
     return {"duration": dur, "width": w, "height": h}
+
+
+# ── 호버 미리보기 스트립 (6컷 스프라이트 JPEG) ──────────────
+def video_strip_path(v: dict) -> Path:
+    key = hashlib.sha1(f"s|{v['path']}|{v['mtime']}".encode("utf-8")).hexdigest()
+    return thumb_dir() / "strips" / key[:2] / f"{key}.jpg"
+
+
+def make_video_strip(v: dict, out: Path) -> None:
+    """영상 6개 구간 장면을 320x180 가로 스프라이트(1920x180) JPEG 한 장으로 저장."""
+    import av
+
+    frames: list[Image.Image] = []
+    with av.open(v["path"]) as c:
+        if not c.streams.video:
+            raise ValueError("영상 스트림 없음")
+        s = c.streams.video[0]
+        s.thread_type = "AUTO"
+        if c.duration:
+            dur = c.duration / 1_000_000
+        elif s.duration and s.time_base:
+            dur = float(s.duration * s.time_base)
+        else:
+            dur = 0.0
+        if dur < 1.5:
+            raise ValueError("짧은 영상")
+        last_img = None
+        for pos in STRIP_POSITIONS:
+            try:
+                frame = _grab(c, s, dur * pos)
+            except Exception:
+                frame = None
+            if frame is not None:
+                tw = min(STRIP_W, frame.width)
+                th = max(2, round(tw * frame.height / max(1, frame.width)))
+                im = frame.reformat(width=tw, height=th, format="rgb24").to_image()
+                im.thumbnail((STRIP_W, STRIP_H), Image.Resampling.LANCZOS)
+                tile = Image.new("RGB", (STRIP_W, STRIP_H), (12, 12, 14))
+                tile.paste(im, ((STRIP_W - im.width) // 2, (STRIP_H - im.height) // 2))
+                last_img = tile
+            if last_img is not None:
+                frames.append(last_img)
+    if not frames:
+        raise ValueError("미리보기 프레임 없음")
+    while len(frames) < STRIP_COUNT:
+        frames.append(frames[-1])
+    sheet = Image.new("RGB", (STRIP_W * STRIP_COUNT, STRIP_H), (12, 12, 14))
+    for i, tile in enumerate(frames[:STRIP_COUNT]):
+        sheet.paste(tile, (i * STRIP_W, 0))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + f".{threading.get_ident()}.tmp")
+    sheet.save(tmp, "JPEG", quality=80)
+    os.replace(tmp, out)
+
+
+class PreviewStripLoader(QObject):
+    """호버 중인 영상 1개만 백그라운드에서 6컷 미리보기 스트립으로 준비."""
+
+    ready = Signal(int, QImage)   # video id, sprite QImage
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cond = threading.Condition()
+        self._pending: dict | None = None
+        self._failed: set[int] = set()
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="VideoStrip", daemon=True)
+        self._thread.start()
+
+    def request(self, v: dict):
+        if v["id"] in self._failed:
+            return
+        with self._cond:
+            self._pending = dict(v)
+            self._cond.notify()
+
+    def cancel(self):
+        with self._cond:
+            self._pending = None
+
+    def shutdown(self):
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._stop and self._pending is None:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                v = self._pending
+                self._pending = None
+            vid = v["id"]
+            try:
+                out = video_strip_path(v)
+                if not out.exists():
+                    make_video_strip(v, out)
+                img = QImage(str(out))
+                if img.isNull():
+                    raise ValueError("strip decode failed")
+                self.ready.emit(vid, img)
+            except Exception:
+                self._failed.add(vid)
 
 
 # ── 스캔 ─────────────────────────────────────────────────
