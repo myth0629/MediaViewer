@@ -21,6 +21,8 @@ from .reader_thumbs import PageThumbSidebar
 from .widgets import ElidedLabel, bar_separator, segmented
 
 DEFAULT_SIZE = (1000, 1414)
+DECODED_BYTES = 192 * 1024 * 1024    # 원본 픽스맵 캐시 상한
+RENDERED_BYTES = 256 * 1024 * 1024   # 표시 크기 렌더 캐시 상한
 READER_BG = QColor("#0b0c0f")
 _KEEP_PLAYLIST = object()
 
@@ -220,8 +222,9 @@ class ReaderWidget(QWidget):
         self.page = 0
         self.zoom = 1.0
         # 개수가 아니라 실제 바이트로 제한 (큰 원본/4K 화면에서도 메모리 상한 고정)
-        self.decoded = ByteLRU(192 * 1024 * 1024)
-        self.rendered = ByteLRU(256 * 1024 * 1024)
+        self.decoded = ByteLRU(DECODED_BYTES)
+        self.rendered = ByteLRU(RENDERED_BYTES)
+        self._stale: set[tuple] = set()   # 업스케일러가 바뀌어 다시 만들 렌더 (새것이 올 때까지 계속 보여 줌)
         self._default_size = DEFAULT_SIZE
         self.rects: list[tuple[int, QRectF]] = []
         self.tops: list[float] = []          # 웹툰 모드 페이지 시작 y
@@ -434,7 +437,7 @@ class ReaderWidget(QWidget):
         self.sizes = [(0, 0)] * n
         self._default_size = DEFAULT_SIZE
         self.decoded.clear()
-        self.rendered.clear()
+        self._clear_rendered()
         self.page = start
         self.zoom = max(0.2, min(5.0, float(zoom)))
         self._pending_volume = None
@@ -463,7 +466,7 @@ class ReaderWidget(QWidget):
         self.sizes = []
         self.worker.close()
         self.decoded.clear()
-        self.rendered.clear()
+        self._clear_rendered()
         self.rects = []
         self.tops = []
         self.thumb_panel.release()
@@ -540,6 +543,7 @@ class ReaderWidget(QWidget):
             return
         pm = QPixmap.fromImage(img)
         self.rendered.put((idx, w, h), (pm, method), size_of=pm)
+        self._stale.discard((idx, w, h))
         self.canvas.update()
         self._update_method_label()
         self.schedule()
@@ -686,35 +690,61 @@ class ReaderWidget(QWidget):
         sx, sy = self.scroll.horizontalScrollBar().value(), self.scroll.verticalScrollBar().value()
         visible = QRectF(sx, sy, vw, vh)
         wanted: list[tuple[int, QRectF]] = list(self.visible_rects(visible))
+        ahead: list[tuple[int, QRectF]] = []
         if self.s.page_mode == "webtoon":
-            wanted += self.visible_rects(QRectF(sx, sy + vh, vw, vh * 2))
-            wanted += self.visible_rects(QRectF(sx, max(0, sy - vh), vw, vh))
+            ahead += self.visible_rects(QRectF(sx, sy + vh, vw, vh * 2))
+            ahead += self.visible_rects(QRectF(sx, max(0, sy - vh), vw, vh))
         else:
             for d in list(range(1, self.s.prefetch + 1)) + [-1]:
                 si = self.cur_spread + d
                 if 0 <= si < len(self.spreads):
-                    wanted += self.layout_spread(si)[0]
-        jobs, seen = [], set()
+                    ahead += self.layout_spread(si)[0]
+        vis = dict(wanted)
+        vis_ids = set(vis)
+        pages = {}   # 겹치는 쪽은 한 번만, 보이는 쪽이 앞
+        for idx, r in wanted + ahead:
+            pages.setdefault(idx, r)
+
+        def target(r):
+            return round(r.width() * dpr), round(r.height() * dpr)
+
+        def nbytes(w, h):
+            return w * h * 4
+
+        # 캐시에 다 못 담을 만큼 미리 읽으면 서로 밀어내며 끝없이 다시 읽는다. 보이는 쪽은 무조건 담고
+        # (모자라면 상한을 늘림), 미리 읽는 쪽은 남은 자리만큼만 요청한다.
+        self.decoded.max_bytes = max(DECODED_BYTES, sum(nbytes(*self._size(i)) for i in vis))
+        self.rendered.max_bytes = max(RENDERED_BYTES, sum(nbytes(*target(r)) for r in vis.values()))
+        dec_left, ren_left = self.decoded.max_bytes, self.rendered.max_bytes
+        jobs = []
         allow = self.s.upscale_enabled
-        # 1단계: 아직 원본도 없는 쪽은 디코딩 먼저 (빠르게 무언가 보이도록)
-        for idx, r in wanted:
-            if idx not in self.decoded and ("d", idx) not in seen:
-                seen.add(("d", idx))
-                jobs.append(("decode", idx))
-        # 2단계: 표시 크기에 맞춘 고품질 렌더 / 업스케일
-        for idx, r in wanted:
-            tw, th = round(r.width() * dpr), round(r.height() * dpr)
+        for idx, r in pages.items():
+            shown = idx in vis_ids
+            tw, th = target(r)
             key = (idx, tw, th)
-            if key in self.rendered or key in seen or tw < 8 or th < 8:
-                continue
-            sw = self._size(idx)[0]
-            if (self.sizes[idx][0] > 0 and abs(tw / sw - 1) <= 0.02
-                    and not (allow and self.s.vsr_enhance_all)):
-                continue   # 원본 크기 그대로 그리면 됨
-            seen.add(key)
-            jobs.append(("render", idx, tw, th, allow))
+            sw, sh = self._size(idx)
+            # 원본 크기 그대로 그리면 되는 쪽은 렌더하지 않는다
+            native = tw < 8 or th < 8 or (self.sizes[idx][0] > 0 and abs(tw / sw - 1) <= 0.02
+                                          and not (allow and self.s.vsr_enhance_all))
+            if native and key in self._stale:   # 바꿔 끼울 새 렌더가 없으므로 지우고 원본을 그린다
+                self.rendered.pop(key)
+                self._stale.discard(key)
+                self.canvas.update()
+            # 원본: 렌더가 끝나기 전에 빠르게 보여 줄 용도라, 미리 읽는 쪽은 렌더가 있으면 필요 없다
+            if shown or native or key not in self.rendered:
+                size = nbytes(sw, sh)
+                if shown or size <= dec_left:
+                    dec_left -= size
+                    if self.decoded.get(idx) is None:   # get: 최근 사용으로 표시해 밀려나지 않게
+                        jobs.append(("decode", idx))
+            # 표시 크기에 맞춘 고품질 렌더 / 업스케일
+            if not native:
+                size = nbytes(tw, th)
+                if shown or size <= ren_left:
+                    ren_left -= size
+                    if self.rendered.get(key) is None or key in self._stale:
+                        jobs.append(("render", idx, tw, th, allow))
         # 첫 화면의 디코딩 → 렌더 → 미리 읽기 순서가 되도록 정렬
-        vis_ids = {i for i, _ in self.visible_rects(visible)}
         jobs.sort(key=lambda j: (0 if j[1] in vis_ids else 1, 0 if j[0] == "decode" else 1))
         self.worker.set_jobs(self.token, jobs)
         self._update_method_label()
@@ -1129,7 +1159,7 @@ class ReaderWidget(QWidget):
 
     def toggle_upscale(self):
         self.s.upscale_enabled = not self.s.upscale_enabled
-        self.rendered.clear()
+        self._clear_rendered()
         self._sync_controls()
         self.canvas.update()
         self.schedule()
@@ -1216,9 +1246,13 @@ class ReaderWidget(QWidget):
             self.goto_page(v - 1)
         self.setFocus()
 
+    def _clear_rendered(self):
+        self.rendered.clear()
+        self._stale.clear()
+
     def on_upscaler_status(self, msg: str):
         self.upscale_status = msg
-        self.rendered.clear()
+        self._stale.update(self.rendered)   # 지우지 않고 새 렌더로 바꿔 끼운다 (깜빡임 방지)
         self.canvas.update()
         self.schedule()
 

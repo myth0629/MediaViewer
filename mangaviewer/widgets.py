@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QAbstractItemModel, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy,
-                               QTableView)
+from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
+                               QSizePolicy, QTableView, QVBoxLayout, QWidget)
 
 
 class ElidedLabel(QLabel):
@@ -46,6 +46,55 @@ class ElidedLabel(QLabel):
             self.setToolTip(self._tip)
         else:
             self.setToolTip(self._full if shown != self._full else "")
+
+
+class NoResultPage(QWidget):
+    """등록된 항목은 있지만 지금 검색·분류에 맞는 것이 없을 때 목록 자리에 보여 주는 안내."""
+
+    clear_requested = Signal()   # '검색어 지우기'
+
+    def __init__(self, noun: str, parent=None):
+        super().__init__(parent)
+        self._noun = noun        # 조사까지 붙인 이름: "만화가", "영상이"
+        self.title = QLabel(objectName="emptyTitle")
+        self.msg = QLabel(objectName="empty")
+        for lb in (self.title, self.msg):
+            lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lb.setTextFormat(Qt.TextFormat.PlainText)   # 검색어의 <b> 등을 태그로 읽지 않도록
+            lb.setWordWrap(True)
+        self.clear_btn = QPushButton("검색어 지우기")
+        self.clear_btn.setFixedWidth(180)
+        self.clear_btn.clicked.connect(self.clear_requested)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.addStretch()
+        lay.addWidget(self.title)
+        lay.addWidget(self.msg)
+        lay.addSpacing(8)
+        lay.addWidget(self.clear_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        lay.addStretch()
+
+    def describe(self, query: str, scoped: bool):
+        """query: 검색어 (없으면 ''), scoped: '전체'가 아닌 분류·플레이리스트를 보는 중."""
+        query = query.strip()
+        if query:
+            shown = query if len(query) <= 40 else query[:40] + "…"
+            self.title.setText(f"'{shown}' 검색 결과가 없습니다")
+            self.msg.setText("지금 고른 분류 안에서만 찾았습니다. 모두 찾으려면 왼쪽에서 '전체'를 고르세요."
+                             if scoped else "다른 단어로 찾아보세요. 띄어 쓴 단어는 모두 들어 있는 것만 찾습니다.")
+        else:
+            self.title.setText(f"여기에 해당하는 {self._noun} 없습니다")
+            self.msg.setText("왼쪽에서 다른 분류를 골라 보세요.")
+        self.clear_btn.setVisible(bool(query))
+
+
+def on_rows_changed(model: QAbstractItemModel, slot) -> QTimer:
+    """행 수가 달라지면 slot 을 부른다. 필터가 한 번에 여러 번 알리므로 한 번으로 모은다."""
+    timer = QTimer(model, singleShot=True, interval=0)
+    timer.timeout.connect(slot)
+    for sig in (model.rowsInserted, model.rowsRemoved, model.modelReset):
+        sig.connect(lambda *_: timer.start())
+    return timer
 
 
 def bar_separator() -> QFrame:

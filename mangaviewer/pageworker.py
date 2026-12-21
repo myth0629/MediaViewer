@@ -1,6 +1,7 @@
 """리더용 백그라운드 작업자: 페이지 디코딩, 크기 측정, 표시 크기에 맞춘 렌더링(업스케일 포함).
 
-VSR(CUDA) 컨텍스트는 이 스레드 하나에서만 만들고 쓴다.
+VSR 준비(프로세스 시작·torch 불러오기)는 몇 초가 걸리므로 별도 스레드에서 하고, 그동안 페이지는
+Lanczos 로 먼저 보여 준다. 준비된 뒤의 업스케일(CUDA 컨텍스트)은 이 스레드 하나에서만 한다.
 """
 from __future__ import annotations
 
@@ -48,6 +49,10 @@ class PageWorker(QObject):
         self._open_req: tuple | None = None
         self._config_req: tuple | None = None
         self._config_done = threading.Event()
+        self._init_gen = 0                         # 설정이 바뀔 때마다 증가 (이전 준비 결과는 버린다)
+        self._init_thread: threading.Thread | None = None
+        self._init_proc = None                     # 준비 중인 VSR 프로세스 (취소용)
+        self._init_result: tuple | None = None     # (gen, 업스케일러, 메시지, 품질 목록)
         self._source_closed = threading.Event()   # 열린 권(zip 핸들)이 없을 때 set
         self._source_closed.set()
         self._stop = False
@@ -99,7 +104,8 @@ class PageWorker(QObject):
                   vsr_enhance_all: bool = False):
         with self._cond:
             self._config_done.clear()
-            self._config_req = (backend, quality, strength)
+            self._cancel_init()
+            self._config_req = (self._init_gen, backend, quality, strength)
             self.max_upscale = max_upscale
             self.vsr_enhance_all = bool(vsr_enhance_all)
             self._cond.notify()
@@ -112,18 +118,31 @@ class PageWorker(QObject):
     def shutdown(self):
         with self._cond:
             self._stop = True
+            self._cancel_init()
             self._cond.notify()
         self._thread.join(timeout=2)
+
+    def _cancel_init(self):
+        """진행 중인 VSR 준비를 무효로 만들고 그 프로세스를 끝낸다 (_cond 를 잡은 채 호출)."""
+        self._init_gen += 1
+        proc, self._init_proc = self._init_proc, None
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     # ── 작업자 스레드 ────────────────────────────────
     def _loop(self):
         while True:
             with self._cond:
-                while not (self._stop or self._open_req or self._config_req or self._jobs):
+                while not (self._stop or self._open_req or self._config_req or self._init_result
+                           or self._jobs):
                     self._cond.wait()
                 if self._stop:
                     break
                 config = open_req = job = None
+                ready, self._init_result = self._init_result, None
                 if self._config_req:
                     config, self._config_req = self._config_req, None
                 elif self._open_req:
@@ -135,6 +154,8 @@ class PageWorker(QObject):
             # 설정과 열기 요청이 함께 쌓여 있으면 둘 다 처리한다.
             # (예전엔 elif 라서 열기/닫기 요청이 버려져 이전 권으로 작업하거나 zip 이 열린 채 남았다)
             try:
+                if ready:
+                    self._use_upscaler(*ready)
                 if config:
                     try:
                         self._apply_config(*config)
@@ -149,15 +170,58 @@ class PageWorker(QObject):
             finally:
                 with self._cond:
                     self._running = None
+        if self._init_result:
+            self._init_result[1].close()
         if self._upscaler:
             self._upscaler.close()
         if self._source:
             self._source.close()
 
-    def _apply_config(self, backend, quality, strength):
+    def _apply_config(self, gen, backend, quality, strength):
         if self._upscaler:
             self._upscaler.close()
-        self._upscaler, msg, qualities = create_upscaler(backend, quality, strength)
+            self._upscaler = None      # 새로 준비될 때까지는 _fallback(Lanczos) 사용
+        prev = self._init_thread
+        if backend not in ("auto", "vsr"):
+            if prev is not None:       # 취소한 준비 프로세스가 파일을 놓을 때까지 (VSR 삭제 전)
+                prev.join(timeout=2.5)
+            self._use_upscaler(gen, *create_upscaler(backend, quality, strength))
+            return
+        self._init_thread = threading.Thread(target=self._init_upscaler, daemon=True, name="VsrInit",
+                                             args=(gen, prev, backend, quality, strength))
+        self._init_thread.start()
+
+    def _init_upscaler(self, gen, prev, backend, quality, strength):
+        """VsrInit 스레드: 업스케일러를 준비해 작업자 스레드에 넘긴다."""
+        def on_spawn(proc):
+            with self._cond:
+                if gen == self._init_gen:
+                    self._init_proc = proc
+                    return
+            proc.kill()                # 띄우는 사이에 설정이 바뀜
+
+        if prev is not None:           # 두 준비 작업이 겹치지 않도록
+            prev.join()
+        if gen != self._init_gen:
+            return
+        try:
+            up, msg, qualities = create_upscaler(backend, quality, strength, on_spawn)
+        except Exception as e:
+            traceback.print_exc()
+            up, msg, qualities = LanczosUpscaler(), f"VSR 사용 불가({e}) → Lanczos 로 대체", []
+        with self._cond:
+            if gen == self._init_gen:
+                self._init_proc = None
+                self._init_result = (gen, up, msg, qualities)
+                self._cond.notify()
+                return
+        up.close()
+
+    def _use_upscaler(self, gen, up, msg, qualities):
+        if gen != self._init_gen:      # 넘겨받는 사이에 설정이 또 바뀜
+            up.close()
+            return
+        self._upscaler = up
         self._config_done.set()
         self.status.emit(msg, qualities)
 

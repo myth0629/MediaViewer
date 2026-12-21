@@ -46,7 +46,10 @@ def _ceil8(v: int) -> int:
 
 
 class VsrUpscaler:
-    """RTX VSR. 반드시 생성한 스레드에서만 호출할 것 (CUDA 컨텍스트)."""
+    """RTX VSR. 만들기는 어느 스레드에서나 되지만, upscale/close 는 한 스레드에서만 호출할 것.
+
+    CUDA 효과(effect)는 첫 upscale 때 그 스레드에서 만들어진다.
+    """
 
     name = "RTX VSR"
     supports_enhance = True
@@ -160,7 +163,7 @@ class RemoteVsrUpscaler:
     MIN_SIDE, MAX_LONG, MAX_SHORT = 32, 4608, 4096
 
     def __init__(self, python_exe: str, helper_script: str, quality: str = "", strength: float = 1.0,
-                 extra_env: dict[str, str] | None = None):
+                 extra_env: dict[str, str] | None = None, on_spawn=None):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         env = os.environ.copy()
         for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
@@ -174,6 +177,8 @@ class RemoteVsrUpscaler:
             env=env,
             creationflags=flags,
         )
+        if on_spawn is not None:   # 준비가 끝나기 전에도 밖에서 프로세스를 끝낼 수 있게 알려 준다
+            on_spawn(self._proc)
         assert self._proc.stdout is not None and self._proc.stdin is not None
         line = self._proc.stdout.readline()
         if not line:
@@ -242,8 +247,11 @@ class RemoteVsrUpscaler:
         self._proc = None
 
 
-def create_upscaler(backend: str, quality: str = "", strength: float = 1.0):
-    """(업스케일러, 상태 메시지, VSR 품질 목록) 반환."""
+def create_upscaler(backend: str, quality: str = "", strength: float = 1.0, on_spawn=None):
+    """(업스케일러, 상태 메시지, VSR 품질 목록) 반환. VSR 은 준비에 몇 초가 걸린다.
+
+    on_spawn: VSR 전용 프로세스를 띄운 직후 그 Popen 으로 부른다 (준비 중 취소용).
+    """
     if backend in ("auto", "vsr"):
         # 1) 현재 파이썬 환경에 torch + nvvfx 가 직접 설치된 경우
         try:
@@ -266,7 +274,8 @@ def create_upscaler(backend: str, quality: str = "", strength: float = 1.0):
             try:
                 helper = ensure_helper_script()
                 python_exe, extra_env = vsr_launch()
-                vsr = RemoteVsrUpscaler(python_exe, str(helper), quality, strength, extra_env)
+                vsr = RemoteVsrUpscaler(python_exe, str(helper), quality, strength, extra_env,
+                                        on_spawn)
                 return vsr, f"RTX VSR 사용 중 · {vsr.gpu_name} · {vsr.quality}", vsr.qualities
             except Exception as e:
                 reason = str(e) or e.__class__.__name__

@@ -29,7 +29,7 @@ from .db import Database
 from .sidebar import GROUP_ICONS, SidePanel
 from .sources import natural_key
 from .thumbs import ThumbnailLoader
-from .widgets import install_column_menu
+from .widgets import NoResultPage, install_column_menu, on_rows_changed
 
 COMIC_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -335,12 +335,15 @@ class ComicModel(QAbstractTableModel):
 class ComicFilter(QSortFilterProxyModel):
     """필터 전용 (정렬은 원본 모델이 담당)."""
 
+    filter_changed = Signal()   # 조건이 바뀜 (행 수가 그대로여도 알림)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.category = "all"
         self.group: tuple[str, str] | None = None    # (분류 방식, 값)
         self.playlist_ids: set[int] | None = None
         self.text = ""
+        self.terms: list[str] = []    # 띄어 쓴 단어들 (모두 들어 있어야 함)
 
     def set_filter(self, category=None, group=..., playlist_ids=..., text=None):
         changed = False
@@ -353,9 +356,10 @@ class ComicFilter(QSortFilterProxyModel):
         if text is not None:
             t = text.strip().casefold()
             if t != self.text:
-                self.text, changed = t, True
+                self.text, self.terms, changed = t, t.split(), True
         if changed:
             self.invalidateFilter()
+            self.filter_changed.emit()
 
     def filterAcceptsRow(self, row, parent):
         c = self.sourceModel().rows[row]
@@ -382,7 +386,7 @@ class ComicFilter(QSortFilterProxyModel):
                     return False
             elif group_value(c, mode) != val:
                 return False
-        return not self.text or self.text in c["_fold"]
+        return all(t in c["_fold"] for t in self.terms)
 
 
 # ── 격자(책장) 표지 그리기 ─────────────────────────────
@@ -742,6 +746,11 @@ class LibraryWidget(QWidget):
         self.stack.addWidget(self.grid)
         self.stack.addWidget(self.table)
         self.stack.addWidget(empty)
+        self.no_result = NoResultPage("만화가")
+        self.no_result.clear_requested.connect(self._clear_search)
+        self.stack.addWidget(self.no_result)
+        on_rows_changed(self.proxy, self._update_stack)
+        self.proxy.filter_changed.connect(self._update_stack)   # 안내 문구의 검색어·분류 갱신
 
         # 플레이리스트 선택 시에만 표시되는 컨텍스트 바
         self.pl_bar = QFrame(objectName="playlistBar")
@@ -1028,8 +1037,17 @@ class LibraryWidget(QWidget):
     def _update_stack(self):
         if not self.model.rows:
             self.stack.setCurrentIndex(2)
+        elif not self.proxy.rowCount():
+            p = self.proxy
+            self.no_result.describe(p.text, p.category != "all" or p.group is not None
+                                    or p.playlist_ids is not None)
+            self.stack.setCurrentIndex(3)
         else:
             self.stack.setCurrentIndex(0 if self._view == "grid" else 1)
+
+    def _clear_search(self):
+        self.search.clear()
+        self.search.setFocus()
 
     def _set_thumb_size(self, v):
         self.delegate.cover_w = v

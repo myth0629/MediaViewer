@@ -18,6 +18,9 @@ class ByteLRU:
     def __len__(self):
         return len(self._d)
 
+    def __iter__(self):
+        return iter(self._d)
+
     def __contains__(self, key):
         return key in self._d
 

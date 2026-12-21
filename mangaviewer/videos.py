@@ -25,7 +25,7 @@ from .sources import natural_key
 from .thumbs import ThumbnailLoader
 from .videotools import (STRIP_COUNT, STRIP_H, STRIP_POSITIONS, STRIP_W, PreviewStripLoader,
                          VideoScanner, make_video_thumb, play, resolve_player, video_thumb_path)
-from .widgets import install_column_menu
+from .widgets import NoResultPage, install_column_menu, on_rows_changed
 
 ROLE = Qt.ItemDataRole.UserRole + 1
 (C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_VIEWS, C_PLAYED, C_MTIME, C_ADDED, C_TAGS) = range(11)
@@ -282,9 +282,12 @@ class VideoModel(QAbstractTableModel):
 
 
 class VideoFilter(QSortFilterProxyModel):
+    filter_changed = Signal()   # 조건이 바뀜 (행 수가 그대로여도 알림)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.category, self.folder, self.tag, self.playlist_ids, self.text = "all", None, None, None, ""
+        self.terms: list[str] = []    # 띄어 쓴 단어들 (모두 들어 있어야 함)
 
     def set_filter(self, category=None, folder=..., tag=..., playlist_ids=..., text=None):
         changed = False
@@ -298,8 +301,10 @@ class VideoFilter(QSortFilterProxyModel):
             self.playlist_ids, changed = playlist_ids, True
         if text is not None and text.strip().casefold() != self.text:
             self.text, changed = text.strip().casefold(), True
+            self.terms = self.text.split()
         if changed:
             self.invalidateFilter()
+            self.filter_changed.emit()
 
     def filterAcceptsRow(self, row, parent):
         v = self.sourceModel().rows[row]
@@ -319,7 +324,7 @@ class VideoFilter(QSortFilterProxyModel):
             tags = v.get("_tags") or ()
             if (self.tag == "" and tags) or (self.tag != "" and self.tag not in tags):
                 return False
-        return not self.text or self.text in v["_fold"]
+        return all(t in v["_fold"] for t in self.terms)
 
 
 class VideoDelegate(QStyledItemDelegate):
@@ -679,6 +684,11 @@ class VideoLibraryWidget(QWidget):
         self.stack = QStackedWidget()
         for wdg in (self.grid, self.table, empty):
             self.stack.addWidget(wdg)
+        self.no_result = NoResultPage("영상이")
+        self.no_result.clear_requested.connect(self._clear_search)
+        self.stack.addWidget(self.no_result)
+        on_rows_changed(self.proxy, self._update_stack)
+        self.proxy.filter_changed.connect(self._update_stack)   # 안내 문구의 검색어·분류 갱신
 
         # 플레이리스트 선택 시에만 표시되는 컨텍스트 바
         self.pl_bar = QFrame(objectName="playlistBar")
@@ -977,7 +987,19 @@ class VideoLibraryWidget(QWidget):
         self._update_stack()
 
     def _update_stack(self):
-        self.stack.setCurrentIndex(2 if not self.model.rows else (0 if self._view == "grid" else 1))
+        if not self.model.rows:
+            self.stack.setCurrentIndex(2)
+        elif not self.proxy.rowCount():
+            p = self.proxy
+            self.no_result.describe(p.text, p.category != "all" or p.folder is not None
+                                    or p.tag is not None or p.playlist_ids is not None)
+            self.stack.setCurrentIndex(3)
+        else:
+            self.stack.setCurrentIndex(0 if self._view == "grid" else 1)
+
+    def _clear_search(self):
+        self.search.clear()
+        self.search.setFocus()
 
     def _set_thumb_size(self, v):
         self.delegate.thumb_w = self.s.video_thumb_size = v
