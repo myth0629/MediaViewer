@@ -752,27 +752,29 @@ class ReaderWidget(QWidget):
             self.go_spread(self.spread_of[page])
             self._set_page(page)
 
-    def next_page(self):
+    def next_page(self, allow_volume: bool = True):
         self._pending_volume = self._pending_volume if self._at_end() else None
         if self.s.page_mode == "webtoon":
             if self._at_end():
-                self._volume_edge(+1)
+                if allow_volume:
+                    self._volume_edge(+1)
             else:
                 self._smooth_scroll(int(self._viewport()[1] * 0.9))
         elif self.cur_spread < len(self.spreads) - 1:
             self.go_spread(self.cur_spread + 1)
-        else:
+        elif allow_volume:
             self._volume_edge(+1)
 
-    def prev_page(self):
+    def prev_page(self, allow_volume: bool = True):
         if self.s.page_mode == "webtoon":
             if self.scroll.verticalScrollBar().value() <= 0:
-                self._volume_edge(-1)
+                if allow_volume:
+                    self._volume_edge(-1)
             else:
                 self._smooth_scroll(-int(self._viewport()[1] * 0.9))
         elif self.cur_spread > 0:
             self.go_spread(self.cur_spread - 1)
-        else:
+        elif allow_volume:
             self._volume_edge(-1)
 
     def _at_end(self):
@@ -893,13 +895,10 @@ class ReaderWidget(QWidget):
                 self._rand_pos = len(self._rand_history) - 1
             self._rand_seen.add(sib["id"])
             self._next_rand_id = None
-            # 랜덤 모드에서는 이전/다음 모두 첫 쪽(또는 이어 읽기)으로 여는 게 자연스럽다
+            # 랜덤·일반 모드 모두 이전/다음 권 이동 시 무조건 1쪽(표지)부터 연다
             self.open_comic(sib, from_start=True, _keep_rand_history=True)
         else:
-            if step > 0:
-                self.open_comic(sib, from_start=True)
-            else:
-                self.open_comic(sib, start=sib["page_count"] - 1)
+            self.open_comic(sib, from_start=True)
         self.show_toast(sib["title"], 1500)
 
     def mousePressEvent(self, e):
@@ -932,21 +931,15 @@ class ReaderWidget(QWidget):
         vb = self.scroll.verticalScrollBar()
         now = time.time()
 
-        # 웹툰 모드: 배율에 비례한 빠른 픽셀 스크롤
+        # 웹툰 모드: 배율에 비례한 빠른 픽셀 스크롤 (끝에 닿으면 멈춤, 권 이동 안 함)
         if self.s.page_mode == "webtoon":
             step_px = round((dy / 120.0) * 140.0 * speed)
             if step_px == 0:
                 step_px = 1 if dy > 0 else -1
-            if (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0):
-                if now >= self._edge_guard_until:
-                    self._edge_guard_until = now + 0.25
-                    (self.next_page if dy < 0 else self.prev_page)()
-                return True
             vb.setValue(max(0, min(vb.maximum(), vb.value() - step_px)))
-            self._edge_guard_until = now + 0.22
             return True
 
-        # 단면·양면 모드: 화면에 다 들어오면 지연 없이 휠 한 칸당 즉시 넘김
+        # 단면·양면 모드: 화면에 다 들어오면 지연 없이 휠 한 칸당 즉시 넘김 (첫/끝 쪽에서 멈춤)
         if vb.maximum() == 0:
             if now - self._wheel_last > 0.35 or (self._wheel_accum * dy < 0):
                 self._wheel_accum = 0.0
@@ -959,20 +952,25 @@ class ReaderWidget(QWidget):
                 forward = self._wheel_accum < 0
                 self._wheel_accum -= (-steps if forward else steps) * threshold
                 for _ in range(steps):
-                    was_pending = self._pending_volume
-                    (self.next_page if forward else self.prev_page)()
-                    # 권 끝에 닿아 안내 토스트가 막 떴다면 같은 휠 굴림으로 다음 권까지 넘기지 않음
-                    if self._pending_volume and self._pending_volume != was_pending:
+                    before = self.cur_spread
+                    if forward:
+                        self.next_page(allow_volume=False)
+                    else:
+                        self.prev_page(allow_volume=False)
+                    if self.cur_spread == before:
                         self._wheel_accum = 0.0
                         break
             return True
 
-        # 확대/폭 맞춤 상태: 먼저 페이지 내부 스크롤, 끝에 닿았을 때만 잠깐 멈춘 뒤 넘김
+        # 확대/폭 맞춤 상태: 먼저 페이지 내부 스크롤, 끝에 닿으면 다음/이전 쪽 (첫/끝 쪽에서는 멈춤)
         at_edge = (dy < 0 and vb.value() >= vb.maximum()) or (dy > 0 and vb.value() <= 0)
         if at_edge:
             if now >= self._edge_guard_until:
                 self._edge_guard_until = now + 0.08
-                (self.next_page if dy < 0 else self.prev_page)()
+                if dy < 0:
+                    self.next_page(allow_volume=False)
+                else:
+                    self.prev_page(allow_volume=False)
             return True
         step_px = round((dy / 120.0) * 140.0 * speed)
         if step_px == 0:
