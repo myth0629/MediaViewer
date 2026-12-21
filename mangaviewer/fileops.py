@@ -1,32 +1,55 @@
-"""휴지통 이동(Windows SHFileOperationW) 및 중복 의심 파일 찾기 다이얼로그."""
+"""안전한 파일 삭제(Windows 휴지통)와 다중 신호 기반 중복 의심 파일 정리 다이얼로그.
+
+중복 탐지 3단계:
+1. exact  : 파일 크기 + 앞·중간·끝 64KB SHA-256 부분 해시 완전 일치
+2. visual : 캐시된 표지/영상 썸네일 지각 해시(64-bit dHash) + 쪽수/재생 시간 근접
+3. title  : 정규화 제목 · 작품+권 일치 (다른 작가 · 크게 다른 영상 길이는 오탐 방지)
+"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
 import os
 import re
 import shutil
 import sys
+import threading
 import unicodedata
-from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout)
+from PIL import Image
+from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
+from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+                               QProgressBar, QPushButton, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout)
 
 from . import theme
+from .thumbs import thumb_path
+from .videotools import video_thumb_path
 
 
-# ── 휴지통으로 안전 삭제 ─────────────────────────────────
+def _fmt_dur(sec: float) -> str:
+    s = int(sec or 0)
+    if s <= 0:
+        return ""
+    h, r = divmod(s, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+# ── Windows 휴지통으로 삭제 ────────────────────────────────
 def move_to_trash(path: str) -> None:
-    """파일 또는 폴더를 OS 휴지통으로 보낸다 (복원 가능)."""
-    abs_path = os.path.abspath(os.path.normpath(path))
+    """파일 또는 폴더를 휴지통으로 이동. 실패하면 OSError."""
+    abs_path = os.path.abspath(path)
     if not os.path.exists(abs_path):
         return
     if sys.platform == "win32":
-        from ctypes import wintypes
-
         class SHFILEOPSTRUCTW(ctypes.Structure):
             _fields_ = [
                 ("hwnd", wintypes.HWND),
@@ -59,13 +82,13 @@ def move_to_trash(path: str) -> None:
             raise OSError(f"휴지통 이동 실패 (오류 코드 {res})")
         return
 
-    # macOS / Linux 대체 경로
+    # 비윈도우 환경 폴백: FreeDesktop Trash 또는 ~/.Trash 로 이동
     trash_dir = Path.home() / (".Trash" if sys.platform == "darwin" else ".local/share/Trash/files")
     trash_dir.mkdir(parents=True, exist_ok=True)
-    base = os.path.basename(abs_path)
-    dst = trash_dir / base
-    stem, ext = os.path.splitext(base)
+    name = os.path.basename(abs_path)
+    dst = trash_dir / name
     i = 1
+    stem, ext = os.path.splitext(name)
     while dst.exists():
         dst = trash_dir / f"{stem} ({i}){ext}"
         i += 1
@@ -80,6 +103,16 @@ _NUMBER_ONLY_RE = re.compile(
     r"^\s*(?:#|ep\.?|e|vol\.?|v|제)?\s*(\d+(?:\.\d+)?)\s*(?:화|권|편|기|회|부|話|巻)?\s*$",
     re.IGNORECASE,
 )
+
+REASON_ORDER = {"exact": 0, "visual": 1, "title": 2}
+
+
+@dataclass
+class DuplicateGroup:
+    label: str
+    items: list[dict]
+    reason: str          # "exact" | "visual" | "title"
+    reason_label: str    # 사용자 표시 문구
 
 
 def _strip_bracket(m: re.Match) -> str:
@@ -96,72 +129,430 @@ def _compact_title(text: str) -> str:
     return compact if len(compact) >= 2 else _NON_WORD_RE.sub("", s)
 
 
-def find_comic_duplicates(comics: list[dict]) -> list[tuple[str, list[dict]]]:
-    """제목·작품+권 유사성 기준으로 중복 의심 만화 그룹을 찾는다."""
-    buckets: dict[tuple, list[dict]] = {}
-    labels: dict[tuple, str] = {}
-    for c in comics:
-        work = (c.get("work") or "").strip()
-        vol = c.get("volume")
-        if work and vol is not None:
-            key = ("wv", _compact_title(work), float(vol))
-            label = f"{work} {vol:g}권"
-        else:
-            norm = _compact_title(work or c["title"])
-            if not norm:
-                continue
-            key = ("t", norm)
-            label = work or c["title"]
-        buckets.setdefault(key, []).append(c)
-        labels.setdefault(key, label)
+def _norm_author(text: str) -> str:
+    return _NON_WORD_RE.sub("", unicodedata.normalize("NFKC", text or "").casefold())
 
-    groups = [(labels[k], items) for k, items in buckets.items() if len(items) > 1]
-    groups.sort(key=lambda g: (-len(g[1]), g[0].casefold()))
-    return groups
+
+def _quick_file_hash(path: str, size: int) -> str | None:
+    """앞·중간·끝 64KB 샘플로 빠른 파일 동일성 지문(SHA-256)을 계산."""
+    chunk = 65536
+    try:
+        h = hashlib.sha256()
+        h.update(str(size).encode("ascii"))
+        with open(path, "rb") as f:
+            if size <= chunk * 3:
+                h.update(f.read())
+            else:
+                h.update(f.read(chunk))
+                f.seek(size // 2 - chunk // 2)
+                h.update(f.read(chunk))
+                f.seek(size - chunk)
+                h.update(f.read(chunk))
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def compute_dhash(img_path: str | Path) -> tuple[int, int] | None:
+    """캐시된 JPEG 썸네일에서 128-bit 양방향 dHash(수평 64bit + 수직 64bit)를 계산."""
+    try:
+        with Image.open(img_path) as im:
+            try:
+                im.draft("L", (64, 64))
+            except Exception:
+                pass
+            gray = im.convert("L")
+            # 수평 그래디언트 (9x8) + 수직 그래디언트 (8x9)
+            h_px = list(gray.resize((9, 8), Image.Resampling.BILINEAR).getdata())
+            v_px = list(gray.resize((8, 9), Image.Resampling.BILINEAR).getdata())
+    except Exception:
+        return None
+    h_bits = 0
+    for row in range(8):
+        off = row * 9
+        for col in range(8):
+            if h_px[off + col] > h_px[off + col + 1]:
+                h_bits |= 1 << (row * 8 + col)
+    v_bits = 0
+    for row in range(8):
+        off = row * 8
+        for col in range(8):
+            if v_px[off + col] > v_px[off + 8 + col]:
+                v_bits |= 1 << (row * 8 + col)
+    # 단색·여백 위주·단순 줄무늬 표지(낮은 엔트로피)는 오탐 방지를 위해 제외
+    hp, vp = h_bits.bit_count(), v_bits.bit_count()
+    if hp < 8 or hp > 56 or vp < 8 or vp > 56:
+        return None
+    return (h_bits, v_bits)
+
+
+def _hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def _dhash_bands(h: int) -> tuple[int, ...]:
+    """64-bit 해시를 8개 8-bit 대역으로 분할 (해밍 거리 ≤7 을 100% 후보 포착)."""
+    return tuple((h >> (b * 8)) & 0xFF for b in range(8))
+
+
+def _compute_dhashes_parallel(paths: list[tuple[int, str | Path]],
+                              stop_flag: threading.Event | None = None) -> dict[int, tuple[int, int]]:
+    """썸네일 dHash 를 멀티스레드로 빠르게 계산."""
+    if not paths:
+        return {}
+    out: dict[int, tuple[int, int]] = {}
+    if len(paths) < 32:
+        for idx, tp in paths:
+            if stop_flag and stop_flag.is_set():
+                return {}
+            dh = compute_dhash(tp)
+            if dh is not None:
+                out[idx] = dh
+        return out
+
+    def _work(item):
+        if stop_flag and stop_flag.is_set():
+            return None
+        idx, tp = item
+        dh = compute_dhash(tp)
+        return (idx, dh) if dh is not None else None
+
+    workers = min(8, (os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(_work, paths):
+            if stop_flag and stop_flag.is_set():
+                return {}
+            if res is not None:
+                out[res[0]] = res[1]
+    return out
+
+
+class _UnionFind:
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+        self.reason: dict[int, str] = {}   # root -> 가장 신뢰도 높은 매칭 사유
+
+    def find(self, x: int) -> int:
+        p = self.parent
+        while p[x] != x:
+            p[x] = p[p[x]]
+            x = p[x]
+        return x
+
+    def union(self, a: int, b: int, reason: str):
+        ra, rb = self.find(a), self.find(b)
+        best = reason
+        for r in (ra, rb):
+            prev = self.reason.get(r)
+            if prev and REASON_ORDER[prev] < REASON_ORDER[best]:
+                best = prev
+        if ra != rb:
+            self.parent[rb] = ra
+        self.reason[ra] = best
+
+
+def _pages_close(p1: int, p2: int) -> bool:
+    if p1 <= 0 or p2 <= 0:
+        return True
+    diff = abs(p1 - p2)
+    return diff <= max(3, int(max(p1, p2) * 0.12))
+
+
+def find_comic_duplicates_detailed(
+    comics: list[dict],
+    *,
+    use_exact: bool = True,
+    use_visual: bool = True,
+    use_title: bool = True,
+    stop_flag: threading.Event | None = None,
+) -> list[DuplicateGroup]:
+    """파일 해시 + 표지 dHash/쪽수 + 제목(작가 검증)으로 중복 의심 만화 그룹을 찾는다."""
+    n = len(comics)
+    if n < 2:
+        return []
+    uf = _UnionFind(n)
+
+    # 1단계: 파일 크기 + 부분 SHA-256 완전 일치 (zip/cbz)
+    if use_exact:
+        by_size: dict[int, list[int]] = {}
+        for i, c in enumerate(comics):
+            if stop_flag and stop_flag.is_set():
+                return []
+            if c.get("kind") == "zip":
+                sz = _file_size_fast(c, "comic")
+                if sz >= 4096:
+                    by_size.setdefault(sz, []).append(i)
+        for sz, idxs in by_size.items():
+            if len(idxs) < 2:
+                continue
+            by_hash: dict[str, int] = {}
+            for i in idxs:
+                if stop_flag and stop_flag.is_set():
+                    return []
+                fh = _quick_file_hash(comics[i]["path"], sz)
+                if not fh:
+                    continue
+                if fh in by_hash:
+                    uf.union(by_hash[fh], i, "exact")
+                else:
+                    by_hash[fh] = i
+
+    # 2단계: 캐시된 표지 썸네일 128-bit 양방향 dHash + 쪽수 근접 (번역본·원제·리네임·재압축본 포착)
+    if use_visual:
+        thumb_inputs: list[tuple[int, str | Path]] = []
+        for i, c in enumerate(comics):
+            if stop_flag and stop_flag.is_set():
+                return []
+            tp = c.get("_thumb_path")
+            if tp is None and c.get("mtime"):
+                cand = thumb_path(c["path"], c["mtime"])
+                if cand.is_file():
+                    tp = cand
+            if tp:
+                thumb_inputs.append((i, tp))
+
+        dmap = _compute_dhashes_parallel(thumb_inputs, stop_flag)
+        # 12권 이상에서 똑같이 나오는 표지(번역팀 크레딧·공통 안내 페이지 등)는 표지 비교에서 제외
+        dh_freq: dict[tuple[int, int], int] = {}
+        for dh in dmap.values():
+            dh_freq[dh] = dh_freq.get(dh, 0) + 1
+        hashes: list[tuple[int, int, int, int]] = [
+            (idx, dh[0], dh[1], int(comics[idx].get("page_count") or 0))
+            for idx, dh in dmap.items()
+            if dh_freq[dh] < 12
+        ]
+
+        # 수평 해시 8-band 인덱스로 O(N) 후보 추출 후 수평·수직 양축 동시 검증
+        bands: list[dict[int, list[int]]] = [{} for _ in range(8)]
+        checked_pairs: set[tuple[int, int]] = set()
+        visual_edges: list[tuple[int, int]] = []
+        degree: dict[int, int] = {}
+        for pos, (idx, hh, vh, pc) in enumerate(hashes):
+            if stop_flag and stop_flag.is_set():
+                return []
+            bvals = _dhash_bands(hh)
+            cands: set[int] = set()
+            for bi, bv in enumerate(bvals):
+                prev = bands[bi].get(bv)
+                if prev:
+                    cands.update(prev)
+                bands[bi].setdefault(bv, []).append(pos)
+            for opos in cands:
+                oidx, ohh, ovh, opc = hashes[opos]
+                pair = (oidx, idx) if oidx < idx else (idx, oidx)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                if not _pages_close(pc, opc):
+                    continue
+                dh_dist = _hamming(hh, ohh)
+                if dh_dist <= 5:
+                    dv_dist = _hamming(vh, ovh)
+                    if dv_dist <= 5 and (dh_dist + dv_dist) <= 8:
+                        visual_edges.append(pair)
+                        degree[oidx] = degree.get(oidx, 0) + 1
+                        degree[idx] = degree.get(idx, 0) + 1
+        # 공통 배너/템플릿 표지처럼 10권 이상과 동시 매칭되는 허브 노드는 연쇄 오탐 방지를 위해 제외
+        for a, b in visual_edges:
+            if degree.get(a, 0) < 10 and degree.get(b, 0) < 10:
+                uf.union(a, b, "visual")
+
+    # 3단계: 제목 · 작품+권 유사 (서로 다른 작가가 명시된 경우 오탐 제외)
+    if use_title:
+        title_buckets: dict[tuple, list[int]] = {}
+        for i, c in enumerate(comics):
+            work = (c.get("work") or "").strip()
+            vol = c.get("volume")
+            if work and vol is not None:
+                key = ("wv", _compact_title(work), float(vol))
+            else:
+                norm = _compact_title(work or c["title"])
+                if not norm:
+                    continue
+                key = ("t", norm)
+            title_buckets.setdefault(key, []).append(i)
+
+        for idxs in title_buckets.values():
+            if len(idxs) < 2:
+                continue
+            for pos_a in range(len(idxs)):
+                ia = idxs[pos_a]
+                aa = _norm_author(comics[ia].get("author") or "")
+                for pos_b in range(pos_a + 1, len(idxs)):
+                    ib = idxs[pos_b]
+                    ab = _norm_author(comics[ib].get("author") or "")
+                    # 둘 다 작가 정보가 있고 서로 다르면 동명 이작으로 보고 묶지 않음
+                    if aa and ab and aa != ab:
+                        continue
+                    uf.union(ia, ib, "title")
+
+    grouped: dict[int, list[int]] = {}
+    for i in range(n):
+        grouped.setdefault(uf.find(i), []).append(i)
+
+    reason_names = {
+        "exact": "완전 동일",
+        "visual": "표지·쪽수 일치",
+        "title": "제목 유사",
+    }
+    out: list[DuplicateGroup] = []
+    for root, idxs in grouped.items():
+        if len(idxs) < 2:
+            continue
+        items = [comics[i] for i in idxs]
+        reason = uf.reason.get(root, "title")
+        first = items[0]
+        work = (first.get("work") or "").strip()
+        vol = first.get("volume")
+        label = f"{work} {vol:g}권" if (work and vol is not None) else (work or first["title"])
+        out.append(DuplicateGroup(label=label, items=items, reason=reason, reason_label=reason_names[reason]))
+
+    out.sort(key=lambda g: (REASON_ORDER[g.reason], -len(g.items), g.label.casefold()))
+    return out
+
+
+def find_comic_duplicates(comics: list[dict]) -> list[tuple[str, list[dict]]]:
+    """중복 의심 만화 그룹 (하위 호환 튜플 반환)."""
+    return [(g.label, g.items) for g in find_comic_duplicates_detailed(comics)]
+
+
+def find_video_duplicates_detailed(
+    videos: list[dict],
+    *,
+    use_exact: bool = True,
+    use_visual: bool = True,
+    use_title: bool = True,
+    stop_flag: threading.Event | None = None,
+) -> list[DuplicateGroup]:
+    """파일 해시 + 재생시간/썸네일 dHash + 제목(길이 검증)으로 중복 의심 영상 그룹을 찾는다."""
+    n = len(videos)
+    if n < 2:
+        return []
+    uf = _UnionFind(n)
+
+    # 1단계: 같은 파일 크기 → 부분 해시 완전 일치 (파일이 없거나 테스트용 가짜 경로면 크기+길이로 폴백)
+    if use_exact:
+        by_size: dict[int, list[int]] = {}
+        for i, v in enumerate(videos):
+            if stop_flag and stop_flag.is_set():
+                return []
+            sz = int(v.get("size") or 0)
+            if sz >= 1_048_576:
+                by_size.setdefault(sz, []).append(i)
+        for sz, idxs in by_size.items():
+            if len(idxs) < 2:
+                continue
+            by_hash: dict[str, int] = {}
+            by_dur: dict[int, int] = {}
+            for i in idxs:
+                if stop_flag and stop_flag.is_set():
+                    return []
+                fh = _quick_file_hash(videos[i]["path"], sz)
+                if fh:
+                    if fh in by_hash:
+                        uf.union(by_hash[fh], i, "exact")
+                    else:
+                        by_hash[fh] = i
+                else:
+                    # 실제 파일 접근 불가(테스트·네트워크 미연결 등) 시 크기+길이(초) 일치 폴백
+                    dur = int(round(videos[i].get("duration") or 0))
+                    if dur in by_dur:
+                        uf.union(by_dur[dur], i, "exact")
+                    else:
+                        by_dur[dur] = i
+
+    # 2단계: 재생 시간(±2.0초) + 썸네일 장면 128-bit 양방향 dHash 유사
+    if use_visual:
+        thumb_inputs: list[tuple[int, str | Path]] = []
+        for i, v in enumerate(videos):
+            if stop_flag and stop_flag.is_set():
+                return []
+            dur = float(v.get("duration") or 0.0)
+            if dur <= 1.0:
+                continue
+            tp = v.get("_thumb_path")
+            if tp is None and v.get("mtime"):
+                cand = video_thumb_path(v)
+                if cand.is_file():
+                    tp = cand
+            if tp:
+                thumb_inputs.append((i, tp))
+
+        dmap = _compute_dhashes_parallel(thumb_inputs, stop_flag)
+        entries: list[tuple[float, int, int, int]] = [
+            (float(videos[idx].get("duration") or 0.0), idx, dh[0], dh[1])
+            for idx, dh in dmap.items()
+        ]
+        entries.sort(key=lambda x: x[0])
+        m = len(entries)
+        visual_edges: list[tuple[int, int]] = []
+        degree: dict[int, int] = {}
+        for a in range(m):
+            if stop_flag and stop_flag.is_set():
+                return []
+            da, ia, ha, va = entries[a]
+            for b in range(a + 1, m):
+                db_, ib, hb, vb = entries[b]
+                if db_ - da > 2.0:
+                    break
+                dh_dist = _hamming(ha, hb)
+                if dh_dist <= 6:
+                    dv_dist = _hamming(va, vb)
+                    if dv_dist <= 6 and (dh_dist + dv_dist) <= 10:
+                        visual_edges.append((ia, ib))
+                        degree[ia] = degree.get(ia, 0) + 1
+                        degree[ib] = degree.get(ib, 0) + 1
+        # 시리즈 공통 오프닝/타이틀 카드처럼 8개 이상과 동시에 겹치는 허브는 제외
+        for a, b in visual_edges:
+            if degree.get(a, 0) < 8 and degree.get(b, 0) < 8:
+                uf.union(a, b, "visual")
+
+    # 3단계: 정규화 제목 유사 (둘 다 길이가 있고 차이가 크면 오탐 방지)
+    if use_title:
+        title_buckets: dict[str, list[int]] = {}
+        for i, v in enumerate(videos):
+            tk = _compact_title(v["title"])
+            if tk:
+                title_buckets.setdefault(tk, []).append(i)
+        for idxs in title_buckets.values():
+            if len(idxs) < 2:
+                continue
+            for pa in range(len(idxs)):
+                ia = idxs[pa]
+                da = float(videos[ia].get("duration") or 0.0)
+                for pb in range(pa + 1, len(idxs)):
+                    ib = idxs[pb]
+                    db_ = float(videos[ib].get("duration") or 0.0)
+                    if da > 0 and db_ > 0:
+                        tol = max(5.0, min(da, db_) * 0.15)
+                        if abs(da - db_) > tol:
+                            continue
+                    uf.union(ia, ib, "title")
+
+    grouped: dict[int, list[int]] = {}
+    for i in range(n):
+        grouped.setdefault(uf.find(i), []).append(i)
+
+    reason_names = {
+        "exact": "완전 동일",
+        "visual": "장면·길이 일치",
+        "title": "제목 유사",
+    }
+    out: list[DuplicateGroup] = []
+    for root, idxs in grouped.items():
+        if len(idxs) < 2:
+            continue
+        items = [videos[i] for i in idxs]
+        reason = uf.reason.get(root, "title")
+        out.append(DuplicateGroup(label=items[0]["title"], items=items, reason=reason, reason_label=reason_names[reason]))
+
+    out.sort(key=lambda g: (REASON_ORDER[g.reason], -len(g.items), g.label.casefold()))
+    return out
 
 
 def find_video_duplicates(videos: list[dict]) -> list[tuple[str, list[dict]]]:
-    """정규화 제목 또는 동일한 파일 크기+길이 기준으로 중복 의심 영상 그룹을 찾는다."""
-    # Union-Find 로 제목 중복과 크기+길이 중복을 깔끔하게 합친다
-    n = len(videos)
-    parent = list(range(n))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    by_title: dict[str, int] = {}
-    by_size: dict[tuple[int, int], int] = {}
-    for i, v in enumerate(videos):
-        tk = _compact_title(v["title"])
-        if tk:
-            if tk in by_title:
-                union(by_title[tk], i)
-            else:
-                by_title[tk] = i
-        sz = int(v.get("size") or 0)
-        dur = int(round(v.get("duration") or 0))
-        if sz >= 1_048_576:
-            sk = (sz, dur)
-            if sk in by_size:
-                union(by_size[sk], i)
-            else:
-                by_size[sk] = i
-
-    grouped: dict[int, list[dict]] = {}
-    for i, v in enumerate(videos):
-        grouped.setdefault(find(i), []).append(v)
-
-    groups = [(items[0]["title"], items) for items in grouped.values() if len(items) > 1]
-    groups.sort(key=lambda g: (-len(g[1]), g[0].casefold()))
-    return groups
+    """중복 의심 영상 그룹 (하위 호환 튜플 반환)."""
+    return [(g.label, g.items) for g in find_video_duplicates_detailed(videos)]
 
 
 def _fmt_size(b: int) -> str:
@@ -210,6 +601,43 @@ def _keep_score(item: dict, kind: str) -> tuple:
     )
 
 
+def _item_thumb_icon(item: dict, kind: str) -> QIcon | None:
+    if not item.get("mtime"):
+        return None
+    cand = thumb_path(item["path"], item["mtime"]) if kind == "comic" else video_thumb_path(item)
+    if not cand.is_file():
+        return None
+    pm = QPixmap(str(cand))
+    if pm.isNull():
+        return None
+    sz = QSize(36, 50) if kind == "comic" else QSize(60, 34)
+    return QIcon(pm.scaled(sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+class _DupScanWorker(QObject):
+    done = Signal(list)
+
+    def __init__(self, kind: str, items: list[dict]):
+        super().__init__()
+        self._kind = kind
+        self._items = list(items)
+        self._stop = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, name="DupScanner", daemon=True).start()
+
+    def cancel(self):
+        self._stop.set()
+
+    def _run(self):
+        if self._kind == "comic":
+            groups = find_comic_duplicates_detailed(self._items, stop_flag=self._stop)
+        else:
+            groups = find_video_duplicates_detailed(self._items, stop_flag=self._stop)
+        if not self._stop.is_set():
+            self.done.emit(groups)
+
+
 # ── 중복 파일 정리 다이얼로그 ────────────────────────────
 class DuplicatesDialog(QDialog):
     def __init__(self, kind: str, items: list[dict], on_trash_paths, parent=None, on_before_trash=None):
@@ -218,47 +646,59 @@ class DuplicatesDialog(QDialog):
         self._on_trash_paths = on_trash_paths
         self._on_before_trash = on_before_trash
         self.deleted_paths: list[str] = []
-        unit = "권" if kind == "comic" else "개"
+        self._all_groups: list[DuplicateGroup] = []
+        self._worker: _DupScanWorker | None = None
+        self._unit = "권" if kind == "comic" else "개"
+
         self.setWindowTitle(f"중복 의심 {'만화' if kind == 'comic' else '영상'} 찾기")
-        self.resize(860, 560)
+        self.resize(940, 620)
         theme.apply_dark_titlebar(self)
 
-        groups = find_comic_duplicates(items) if kind == "comic" else find_video_duplicates(items)
-        total_dups = sum(len(g[1]) for g in groups)
-
-        self.summary = QLabel(
-            f"중복 의심 <b>{len(groups)}그룹</b> (총 {total_dups}{unit}) — "
-            "체크한 항목을 Windows 휴지통으로 보냅니다. 더블클릭하면 파일 위치를 엽니다."
-            if groups else "중복으로 의심되는 항목이 없습니다."
-        )
+        self.summary = QLabel("파일 해시 · 표지/장면 유사도 · 제목을 분석하는 중…")
         self.summary.setWordWrap(True)
 
+        # 판정 사유 필터 바
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(14)
+        self.chk_exact = QCheckBox("완전 동일 (파일 해시)")
+        self.chk_visual = QCheckBox("표지·쪽수 일치" if kind == "comic" else "장면·길이 일치")
+        self.chk_title = QCheckBox("제목 유사")
+        for chk in (self.chk_exact, self.chk_visual, self.chk_title):
+            chk.setChecked(True)
+            chk.toggled.connect(self._apply_filters)
+            filter_row.addWidget(chk)
+        filter_row.addStretch()
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedHeight(5)
+        self.progress.setTextVisible(False)
+
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["제목", "정보", "수정일", "경로"])
+        self.tree.setHeaderLabels(["제목 (썸네일 비교)", "정보", "수정일", "경로"])
         self.tree.setAlternatingRowColors(True)
         self.tree.setRootIsDecorated(True)
+        self.tree.setIconSize(QSize(36, 50) if kind == "comic" else QSize(60, 34))
         self.tree.itemDoubleClicked.connect(self._open_item_location)
         hh = self.tree.header()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.tree.setColumnWidth(0, 280)
-        self.tree.setColumnWidth(1, 145)
+        self.tree.setColumnWidth(0, 340)
+        self.tree.setColumnWidth(1, 165)
         self.tree.setColumnWidth(2, 92)
 
-        self._populate(groups)
+        self.auto_btn = QPushButton("자동 선택 (그룹당 1개 남기기)")
+        self.auto_btn.setToolTip("즐겨찾기·읽은 기록·해상도/페이지 수가 높은 1개만 남기고 나머지를 자동 체크합니다")
+        self.auto_btn.setEnabled(False)
+        self.auto_btn.clicked.connect(self._auto_select)
 
-        auto_btn = QPushButton("자동 선택 (그룹당 1개 남기기)")
-        auto_btn.setToolTip("즐겨찾기·읽은 기록·해상도/페이지 수가 높은 1개만 남기고 나머지를 자동 체크합니다")
-        auto_btn.setEnabled(bool(groups))
-        auto_btn.clicked.connect(self._auto_select)
-
-        clear_btn = QPushButton("선택 해제")
-        clear_btn.setEnabled(bool(groups))
-        clear_btn.clicked.connect(self._clear_checks)
+        self.clear_btn = QPushButton("선택 해제")
+        self.clear_btn.setEnabled(False)
+        self.clear_btn.clicked.connect(self._clear_checks)
 
         self.del_btn = QPushButton("선택 항목 휴지통으로 삭제")
         self.del_btn.setProperty("primary", True)
-        self.del_btn.setEnabled(bool(groups))
+        self.del_btn.setEnabled(False)
         self.del_btn.clicked.connect(self._delete_checked)
 
         close_btn = QPushButton("닫기")
@@ -266,28 +706,77 @@ class DuplicatesDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        btn_row.addWidget(auto_btn)
-        btn_row.addWidget(clear_btn)
+        btn_row.addWidget(self.auto_btn)
+        btn_row.addWidget(self.clear_btn)
         btn_row.addStretch()
         btn_row.addWidget(self.del_btn)
         btn_row.addWidget(close_btn)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 16)
-        lay.setSpacing(10)
+        lay.setSpacing(9)
         lay.addWidget(self.summary)
+        lay.addLayout(filter_row)
+        lay.addWidget(self.progress)
         lay.addWidget(self.tree, 1)
         lay.addLayout(btn_row)
 
-    def _populate(self, groups: list[tuple[str, list[dict]]]):
+        self._worker = _DupScanWorker(kind, items)
+        self._worker.done.connect(self._on_scan_done)
+        self._worker.start()
+
+    def _on_scan_done(self, groups: list[DuplicateGroup]):
+        self._worker = None
+        self.progress.hide()
+        self._all_groups = groups
+        counts = {"exact": 0, "visual": 0, "title": 0}
+        for g in groups:
+            counts[g.reason] = counts.get(g.reason, 0) + 1
+        self.chk_exact.setText(f"완전 동일 ({counts['exact']})")
+        v_lbl = "표지·쪽수 일치" if self.kind == "comic" else "장면·길이 일치"
+        self.chk_visual.setText(f"{v_lbl} ({counts['visual']})")
+        self.chk_title.setText(f"제목 유사 ({counts['title']})")
+        self._apply_filters()
+
+    def _apply_filters(self):
+        allowed = set()
+        if self.chk_exact.isChecked():
+            allowed.add("exact")
+        if self.chk_visual.isChecked():
+            allowed.add("visual")
+        if self.chk_title.isChecked():
+            allowed.add("title")
+        shown = [g for g in self._all_groups if g.reason in allowed]
+        self._populate(shown)
+        has_any = bool(shown)
+        self.auto_btn.setEnabled(has_any)
+        self.clear_btn.setEnabled(has_any)
+        self.del_btn.setEnabled(has_any)
+        total_dups = sum(len(g.items) for g in shown)
+        if shown:
+            self.summary.setText(
+                f"중복 의심 <b>{len(shown)}그룹</b> (총 {total_dups}{self._unit}) — "
+                "체크한 항목을 Windows 휴지통으로 보냅니다. 더블클릭하면 파일 위치를 엽니다."
+            )
+        elif self._all_groups:
+            self.summary.setText("선택한 조건에 해당하는 중복 그룹이 없습니다.")
+        else:
+            self.summary.setText("중복으로 의심되는 항목이 없습니다.")
+
+    def _populate(self, groups: list[DuplicateGroup]):
         self.tree.clear()
-        for label, items in groups:
-            top = QTreeWidgetItem([f"{label}  ({len(items)}개)", "", "", ""])
+        reason_colors = {
+            "exact": QColor("#56c88a"),   # 확실: 에메랄드
+            "visual": theme.ACCENT,       # 매우 높음: 앰버
+            "title": QColor("#8ea4c8"),   # 참고: 소프트 블루그레이
+        }
+        for g in groups:
+            top = QTreeWidgetItem([f"[{g.reason_label}]  {g.label}  ({len(g.items)}개)", "", "", ""])
             f = top.font(0); f.setBold(True); top.setFont(0, f)
-            top.setForeground(0, theme.ACCENT)
+            top.setForeground(0, reason_colors.get(g.reason, theme.ACCENT))
             top.setFlags(Qt.ItemFlag.ItemIsEnabled)
             self.tree.addTopLevelItem(top)
-            ordered = sorted(items, key=lambda x: _keep_score(x, self.kind), reverse=True)
+            ordered = sorted(g.items, key=lambda x: _keep_score(x, self.kind), reverse=True)
             for it in ordered:
                 if self.kind == "comic":
                     parts = [f"{it['page_count']}쪽"]
@@ -302,15 +791,19 @@ class DuplicatesDialog(QDialog):
                     parts = []
                     if it.get("height"):
                         parts.append(f"{min(it['width'], it['height'])}p")
+                    dur = _fmt_dur(it.get("duration") or 0)
+                    if dur:
+                        parts.append(dur)
                     if it.get("size"):
                         parts.append(_fmt_size(it["size"]))
-                    if it.get("play_count"):
-                        parts.append("봄")
                     if it.get("favorite"):
                         parts.append("★")
                 child = QTreeWidgetItem([
                     it["title"], " · ".join(parts), _fmt_date(it.get("mtime") or 0), it["path"]
                 ])
+                ic = _item_thumb_icon(it, self.kind)
+                if ic:
+                    child.setIcon(0, ic)
                 child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.CheckState.Unchecked)
                 child.setData(0, Qt.ItemDataRole.UserRole, it)
@@ -396,6 +889,12 @@ class DuplicatesDialog(QDialog):
             if self.tree.topLevelItem(i).childCount() <= 1:
                 self.tree.takeTopLevelItem(i)
         if ok_paths:
+            gone = set(ok_paths)
+            self._all_groups = [
+                DuplicateGroup(g.label, [x for x in g.items if x["path"] not in gone], g.reason, g.reason_label)
+                for g in self._all_groups
+            ]
+            self._all_groups = [g for g in self._all_groups if len(g.items) > 1]
             self.deleted_paths.extend(ok_paths)
             self._on_trash_paths(ok_paths)
         if failed:
@@ -405,3 +904,13 @@ class DuplicatesDialog(QDialog):
             f"{len(ok_paths)}개를 휴지통으로 보냈습니다. 남은 중복 의심 그룹: <b>{rem}개</b>"
             if rem else f"{len(ok_paths)}개를 휴지통으로 보냈습니다. 남은 중복 의심 항목이 없습니다."
         )
+
+    def done(self, r):
+        if self._worker is not None:
+            self._worker.cancel()
+            try:
+                self._worker.done.disconnect()
+            except RuntimeError:
+                pass
+            self._worker = None
+        super().done(r)

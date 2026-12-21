@@ -328,3 +328,50 @@ def test_video_position_and_vsr_filter(tmp_path):
         assert db.get_video(v["id"])["last_position"] == 0
     finally:
         db.close()
+
+
+def test_multitier_duplicates(tmp_path):
+    from PIL import ImageDraw
+    from mangaviewer.fileops import find_comic_duplicates_detailed, find_video_duplicates_detailed
+
+    # 1. Exact file hash match despite completely different filenames
+    payload = b"ZIPDATA" * 1200
+    f1 = tmp_path / "orig.cbz"
+    f2 = tmp_path / "renamed_copy.cbz"
+    f1.write_bytes(payload)
+    f2.write_bytes(payload)
+
+    # 2. Visual cover dHash + page count match (Japanese vs Korean title, no shared title tokens)
+    cover = Image.new("RGB", (200, 280), (240, 240, 240))
+    d = ImageDraw.Draw(cover)
+    d.rectangle([20, 20, 180, 140], fill=(30, 70, 160))
+    d.ellipse([40, 150, 160, 260], fill=(220, 90, 40))
+    t1 = tmp_path / "c1.jpg"
+    t2 = tmp_path / "c2.jpg"
+    cover.save(t1, "JPEG", quality=90)
+    cover.resize((180, 252)).save(t2, "JPEG", quality=65)   # 약간 다른 해상도·압축률
+
+    comics = [
+        {"id": 1, "title": "Alpha", "work": "Alpha", "author": "A", "volume": None, "kind": "zip", "path": str(f1), "page_count": 30},
+        {"id": 2, "title": "CompletelyDifferent", "work": "CompletelyDifferent", "author": "A", "volume": None, "kind": "zip", "path": str(f2), "page_count": 30},
+        {"id": 3, "title": "日本語タイトル", "work": "日本語タイトル", "author": "", "volume": None, "kind": "folder", "path": "/jp", "page_count": 48, "_thumb_path": t1},
+        {"id": 4, "title": "한국어 번역판", "work": "한국어 번역판", "author": "", "volume": None, "kind": "folder", "path": "/kr", "page_count": 50, "_thumb_path": t2},
+        # 같은 제목이지만 다른 작가 -> 오탐 제외되어야 함
+        {"id": 5, "title": "단편집", "work": "단편집", "author": "작가A", "volume": None, "kind": "folder", "path": "/a", "page_count": 20},
+        {"id": 6, "title": "단편집", "work": "단편집", "author": "작가B", "volume": None, "kind": "folder", "path": "/b", "page_count": 22},
+    ]
+    c_groups = find_comic_duplicates_detailed(comics)
+    by_reason = {g.reason: sorted(x["id"] for x in g.items) for g in c_groups}
+    assert by_reason == {"exact": [1, 2], "visual": [3, 4]}, by_reason
+
+    # 3. Video duration + thumbnail dHash match (720p vs 1080p with different names)
+    #    and title false-positive guard (vastly different duration)
+    videos = [
+        {"id": 10, "title": "clip_raw_720p", "size": 50_000_000, "duration": 600.2, "path": "/v1.mp4", "_thumb_path": t1},
+        {"id": 11, "title": "완전다른이름_1080p", "size": 120_000_000, "duration": 601.0, "path": "/v2.mkv", "_thumb_path": t2},
+        {"id": 12, "title": "Trailer", "size": 5_000_000, "duration": 30.0, "path": "/t1.mp4"},
+        {"id": 13, "title": "Trailer", "size": 500_000_000, "duration": 1800.0, "path": "/t2.mp4"},
+    ]
+    v_groups = find_video_duplicates_detailed(videos)
+    assert len(v_groups) == 1 and v_groups[0].reason == "visual"
+    assert sorted(x["id"] for x in v_groups[0].items) == [10, 11]
