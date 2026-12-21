@@ -11,16 +11,16 @@ PySide6로 만든 데스크톱 만화 뷰어입니다. 영상 탭도 있습니�
   - DB와 설정(`%APPDATA%\MangaViewer`)은 업데이트해도 그대로 유지됩니다.
 - **포터블 버전**: `MangaViewer-v버전-win64.zip`을 압축 해제해 `MangaViewer.exe`를 실행합니다.
 
-배포용 exe에는 용량 때문에 PyTorch가 들어 있지 않습니다. 그래서 업스케일은 Lanczos로 동작합니다. RTX VSR을 쓰려면 아래 **소스로 실행** 방법을 따르세요(소스 실행에서도 **⬆ 업데이트** 버튼으로 `git pull` 및 재시작이 가능합니다).
+배포용 exe에는 용량 때문에 PyTorch가 기본 포함되어 있지 않습니다(기본 Lanczos 동작). RTX GPU가 있다면 설치 후 **⚙ 설정 → 업스케일 → RTX VSR 설치** 버튼 한 번으로 전용 VSR 런타임을 내려받아 바로 사용할 수 있으며, 앱 업데이트 후에도 유지됩니다.
 
 ## 개발 / 배포
 - 테스트: `pip install -e .[dev]` 후 `pytest`
 - exe 빌드: `pyinstaller MangaViewer.spec` → 결과는 `dist/MangaViewer/`에 생깁니다.
-- 설치 파일 빌드(선택): [Inno Setup 6](https://jrsoftware.org/isinfo.php) 설치 후 `iscc /DAppVersion=0.1.0 installer\MangaViewer.iss`
+- 설치 파일 빌드(선택): [Inno Setup 6](https://jrsoftware.org/isinfo.php) 설치 후 `iscc /DAppVersion=0.5.0 installer\MangaViewer.iss`
 - 릴리스:
-  1. `pyproject.toml`과 `mangaviewer/__init__.py`의 버전을 올립니다.
-  2. 커밋 후 `git tag v0.2.0 && git push && git push --tags`를 실행합니다.
-  3. GitHub Actions가 윈도우에서 테스트·exe·설치 파일(`.exe`)·포터블(`.zip`)을 빌드해 Releases에 올립니다.
+  1. `pyproject.toml`, `mangaviewer/__init__.py`, `installer/MangaViewer.iss`의 버전을 올리고 `CHANGELOG.md`에 변경 사항을 적습니다.
+  2. 커밋 후 `git tag v0.5.0 && git push && git push --tags`를 실행합니다.
+  3. GitHub Actions가 윈도우에서 테스트·exe·설치 파일(`.exe`)·포터블(`.zip`)을 빌드하고 `CHANGELOG.md`의 해당 버전 변경 사항을 릴리스 노트로 Releases에 올립니다.
 - `main`에 푸시하거나 PR을 열면 CI가 자동으로 테스트를 돌립니다.
 
 ## 실행 (소스로 실행)
@@ -165,7 +165,8 @@ mangaviewer/
   sources.py            폴더/zip 페이지 읽기, 자연 정렬, 디코딩
   scanner.py            라이브러리 폴더 스캔 (백그라운드)
   thumbs.py             표지 썸네일 생성·캐시 (스레드 풀)
-  upscale.py            RTX VSR(nvvfx) / Lanczos 백엔드
+  upscale.py            RTX VSR(nvvfx / 격리 프로세스) / Lanczos 백엔드
+  vsr_runtime.py        앱 내 RTX VSR 전용 런타임(uv) 자동 설치·삭제 UI
   pageworker.py         페이지 디코딩·렌더링 전용 스레드 (CUDA 컨텍스트 소유)
   library.py            서재 화면 (모델, 필터, 표지 델리게이트)
   reader.py             리더 화면

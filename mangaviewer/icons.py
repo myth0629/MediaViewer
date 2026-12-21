@@ -308,6 +308,14 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(12.0, 16.5), 1.05, 1.05)
 
+    elif name == "pin":
+        # 미니멀 압정 (대각선)
+        p.drawLine(QPointF(14.5, 4.5), QPointF(19.5, 9.5))
+        p.drawLine(QPointF(15.5, 5.5), QPointF(10.5, 10.5))
+        p.drawLine(QPointF(18.5, 8.5), QPointF(13.5, 13.5))
+        p.drawLine(QPointF(8.0, 9.5), QPointF(14.5, 16.0))
+        p.drawLine(QPointF(11.0, 13.0), QPointF(5.0, 19.0))
+
 
 def _render_pm(name: str, color: str, size: int) -> QPixmap:
     dpr = 2

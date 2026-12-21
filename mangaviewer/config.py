@@ -39,6 +39,8 @@ class Settings:
     prefetch: int = 2                  # 앞으로 미리 읽을 화면 수
     slideshow_interval: float = 5.0    # 자동 넘김 간격(초)
     slideshow_next_volume: bool = True # 권이 끝나면 다음 권으로 이어서
+    random_volume: bool = False        # 다음 권 넘길 때 랜덤으로 이동 (셔플)
+    pin_reader_bars: bool = False      # 리더 상·하단 바 고정 (전체 화면·클릭 시 숨기지 않음)
 
     # 업스케일
     upscale_enabled: bool = True

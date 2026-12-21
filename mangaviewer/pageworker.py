@@ -47,6 +47,7 @@ class PageWorker(QObject):
         self._jobs: list[tuple] = []
         self._open_req: tuple | None = None
         self._config_req: tuple | None = None
+        self._config_done = threading.Event()
         self._stop = False
         self._running = None
         self._token = 0
@@ -87,9 +88,15 @@ class PageWorker(QObject):
 
     def configure(self, backend: str, quality: str, strength: float, max_upscale: float):
         with self._cond:
+            self._config_done.clear()
             self._config_req = (backend, quality, strength)
             self.max_upscale = max_upscale
             self._cond.notify()
+
+    def release_upscaler(self, timeout: float = 3.0):
+        """VSR 프로세스를 즉시 종료해 파일 잠금을 해제 (VSR 삭제 전 호출)."""
+        self.configure("lanczos", "", 1.0, self.max_upscale)
+        self._config_done.wait(timeout=timeout)
 
     def shutdown(self):
         with self._cond:
@@ -133,6 +140,7 @@ class PageWorker(QObject):
         if self._upscaler:
             self._upscaler.close()
         self._upscaler, msg, qualities = create_upscaler(backend, quality, strength)
+        self._config_done.set()
         self.status.emit(msg, qualities)
 
     def _do_open(self, token, path, start):
@@ -191,7 +199,7 @@ class PageWorker(QObject):
         method = "원본"
         if scale > 1.02 and allow_up and scale <= self.max_upscale:
             up = self._upscaler or self._fallback
-            if isinstance(up, VsrUpscaler) and not up.supports(img):
+            if hasattr(up, "supports") and not up.supports(img):
                 up = self._fallback
             try:
                 out = up.upscale(img, w, h)

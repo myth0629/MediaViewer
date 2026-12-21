@@ -265,3 +265,39 @@ def test_bookmarks_and_duplicates(tmp_path):
     v_groups = find_video_duplicates(videos)
     assert len(v_groups) == 1
     assert sorted(v["id"] for v in v_groups[0][1]) == [1, 2, 3]
+
+
+def test_remote_vsr_protocol(tmp_path):
+    import sys
+    from mangaviewer.upscale import RemoteVsrUpscaler
+
+    mock_helper = tmp_path / "mock_vsr.py"
+    mock_helper.write_text(
+        "import json, struct, sys\n"
+        "from PIL import Image\n"
+        "out = sys.stdout.buffer\n"
+        "inp = sys.stdin.buffer\n"
+        "out.write((json.dumps({'ok': True, 'gpu': 'Mock RTX', 'quality': 'HIGH', 'qualities': ['HIGH']}) + '\\n').encode())\n"
+        "out.flush()\n"
+        "while True:\n"
+        "    hdr = inp.read(20)\n"
+        "    if not hdr or len(hdr) < 20: break\n"
+        "    sw, sh, dw, dh, g = struct.unpack('<5I', hdr)\n"
+        "    if sw == 0: break\n"
+        "    ch = 1 if g else 3\n"
+        "    raw = inp.read(sw * sh * ch)\n"
+        "    im = Image.frombytes('L' if g else 'RGB', (sw, sh), raw).resize((dw, dh))\n"
+        "    out.write(struct.pack('<3I', im.width, im.height, ch))\n"
+        "    out.write(im.tobytes())\n"
+        "    out.flush()\n",
+        encoding="utf-8",
+    )
+    up = RemoteVsrUpscaler(sys.executable, str(mock_helper), "HIGH", 1.0)
+    try:
+        assert up.gpu_name == "Mock RTX" and up.quality == "HIGH" and up.qualities == ["HIGH"]
+        rgb_out = up.upscale(Image.new("RGB", (64, 48), (10, 20, 30)), 128, 96)
+        assert rgb_out.mode == "RGB" and rgb_out.size == (128, 96)
+        gray_out = up.upscale(Image.new("L", (64, 48), 120), 128, 96)
+        assert gray_out.mode == "L" and gray_out.size == (128, 96)
+    finally:
+        up.close()

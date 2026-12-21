@@ -1182,8 +1182,7 @@ class LibraryWidget(QWidget):
             view = self.grid if obj is self.grid.viewport() else self.table
             c = self._comic_at(view.indexAt(ev.position().toPoint()))
             if c:
-                pl = self._active_playlist_comics() if self._active_playlist_id else None
-                self.open_background_requested.emit(c, pl)
+                self.open_background_requested.emit(c, self._open_context_list())
                 return True
         return super().eventFilter(obj, ev)
 
@@ -1195,11 +1194,22 @@ class LibraryWidget(QWidget):
     def _comic_at(idx) -> dict | None:
         return idx.data(COMIC_ROLE) if idx.isValid() else None
 
+    def visible_comics(self) -> list[dict]:
+        """현재 필터·정렬된 화면 순서 그대로의 만화 목록."""
+        return [
+            c for r in range(self.proxy.rowCount())
+            if (c := self._comic_at(self.proxy.index(r, COL_TITLE))) is not None
+        ]
+
+    def _open_context_list(self) -> list[dict] | None:
+        if self._active_playlist_id:
+            return self._active_playlist_comics()
+        return self.visible_comics() or None
+
     def _open_index(self, idx, from_start):
         c = self._comic_at(idx)
         if c:
-            pl = self._active_playlist_comics() if self._active_playlist_id else None
-            self.open_requested.emit(c, from_start, pl)
+            self.open_requested.emit(c, from_start, self._open_context_list())
 
     def open_random(self):
         n = self.proxy.rowCount()
@@ -1213,8 +1223,10 @@ class LibraryWidget(QWidget):
             view = self._current_view()
             view.setCurrentIndex(idx)
             view.scrollTo(idx)
-            pl = self._active_playlist_comics() if self._active_playlist_id else None
-            self.open_requested.emit(c, False, pl)
+            pl = self._active_playlist_comics() if self._active_playlist_id else self.visible_comics()
+            if not self._active_playlist_id and self.model.sort_key != "random":
+                random.shuffle(pl)
+            self.open_requested.emit(c, False, pl or None)
 
     def _on_trashed_paths(self, paths: list[str]):
         if not paths:
@@ -1492,7 +1504,7 @@ class LibraryWidget(QWidget):
             return
         sel = self._selected()
         targets = sel if any(x is c for x in sel) else [c]
-        pl_ctx = self._active_playlist_comics() if self._active_playlist_id else None
+        pl_ctx = self._open_context_list()
         m = QMenu(self)
         m.addAction("이어 읽기" if c["last_read"] else "읽기",
                     lambda: self.open_requested.emit(c, False, pl_ctx))

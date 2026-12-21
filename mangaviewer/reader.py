@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import bisect
+import random
 import time
 from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
                             QSize, QSizeF, Qt, QTimer, Signal)
@@ -30,7 +31,7 @@ class PageCanvas(QWidget):
         self._press_scroll = (0, 0)
         self._dragged = False
         self._click_timer = QTimer(self, singleShot=True)
-        self._click_timer.timeout.connect(self.r.toggle_bars)
+        self._click_timer.timeout.connect(self.r._on_center_click)
 
     def paintEvent(self, ev):
         r = self.r
@@ -63,8 +64,13 @@ class PageCanvas(QWidget):
             self._dragged = False
         elif e.button() == Qt.MouseButton.MiddleButton:
             self.r.toggle_bars()
+            e.accept()
         elif e.button() == Qt.MouseButton.BackButton:
-            self.r.close_reader()
+            self.r.open_volume(-1)
+            e.accept()
+        elif e.button() == Qt.MouseButton.ForwardButton:
+            self.r.open_volume(+1)
+            e.accept()
 
     def mouseMoveEvent(self, e):
         if self._press is not None and e.buttons() & Qt.MouseButton.LeftButton:
@@ -93,6 +99,11 @@ class PageCanvas(QWidget):
             self._click_timer.start(QApplication.doubleClickInterval())
 
     def mouseDoubleClickEvent(self, e):
+        if e.button() in (Qt.MouseButton.BackButton, Qt.MouseButton.ForwardButton):
+            self.mousePressEvent(e)   # 사이드 버튼 연타는 전체 화면이 아니라 이전/다음 권
+            return
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
         vp = self.r.scroll.viewport()
         x = vp.mapFromGlobal(e.globalPosition().toPoint()).x() / max(1, vp.width())
         if 0.3 <= x <= 0.7:
@@ -114,17 +125,22 @@ class ReaderWidget(QWidget):
     favorite_changed = Signal(int, bool)
     fullscreen_requested = Signal()
 
-    def __init__(self, db: Database, settings, worker: PageWorker, parent=None):
+    def __init__(self, db: Database, settings, worker: PageWorker, parent=None, pool_provider=None):
         super().__init__(parent)
         self.db = db
         self.s = settings
         self.worker = worker
+        self._pool_provider = pool_provider
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.comic: dict | None = None
         self.playlist: list[dict] | None = None
         self._bookmarks: set[int] = set()
         self._count_next_open = True
+        self._rand_history: list[int] = []
+        self._rand_pos: int = -1
+        self._rand_seen: set[int] = set()
+        self._next_rand_id: int | None = None
         self.token = -1
         self.sizes: list[tuple[int, int]] = []
         self.spreads: list[list[int]] = []
@@ -183,6 +199,9 @@ class ReaderWidget(QWidget):
         self.slide_menu.aboutToShow.connect(self._fill_slide_menu)
         self.slide_btn.setMenu(self.slide_menu)
         tl.addWidget(self.slide_btn)
+        self.shuffle_btn = self._btn("", self.toggle_random_volume, "랜덤 권 넘기기 (R)",
+                                     checkable=True, icon_name="shuffle")
+        tl.addWidget(self.shuffle_btn)
         self.bm_btn = self._btn("", self.toggle_bookmark, "현재 쪽 북마크 (B)  ·  목록 (Shift+B)",
                                 icon_name="bookmark")
         self.bm_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -192,6 +211,10 @@ class ReaderWidget(QWidget):
         tl.addWidget(self.bm_btn)
         self.fav_btn = self._btn("", self.toggle_favorite, "즐겨찾기 (S)", icon_name="star")
         tl.addWidget(self.fav_btn)
+        self.pin_btn = self._btn("", self.toggle_pin_bars,
+                                 "상·하단 바 고정 (켜면 전체 화면·가운데 클릭 시 숨기지 않음)",
+                                 checkable=True, icon_name="pin")
+        tl.addWidget(self.pin_btn)
         tl.addWidget(self._btn("", self.fullscreen_requested.emit,
                                "전체 화면 (Enter / 가운데 더블클릭)", icon_name="fullscreen"))
 
@@ -218,8 +241,8 @@ class ReaderWidget(QWidget):
         bl = QHBoxLayout(self.bottom)
         bl.setContentsMargins(12, 7, 12, 7)
         bl.setSpacing(8)
-        self.prev_vol = self._btn("", lambda: self.open_volume(-1), "이전 권 ([)", icon_name="prev_vol")
-        self.next_vol = self._btn("", lambda: self.open_volume(+1), "다음 권 (])", icon_name="next_vol")
+        self.prev_vol = self._btn("", lambda: self.open_volume(-1), "이전 권 ([ / 마우스 뒤로)", icon_name="prev_vol")
+        self.next_vol = self._btn("", lambda: self.open_volume(+1), "다음 권 (] / 마우스 앞으로)", icon_name="next_vol")
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.slider.setTracking(False)
@@ -288,11 +311,18 @@ class ReaderWidget(QWidget):
 
     # ── 열기 / 닫기 ────────────────────────────────────
     def open_comic(self, comic: dict, from_start=False, start: int | None = None,
-                   playlist=_KEEP_PLAYLIST, count_read: bool = True, zoom: float = 1.0):
+                   playlist=_KEEP_PLAYLIST, count_read: bool = True, zoom: float = 1.0,
+                   _keep_rand_history: bool = False):
         self.save_progress()
         if playlist is not _KEEP_PLAYLIST:
             self.playlist = list(playlist) if playlist else None
         self.comic = dict(comic)
+        if not _keep_rand_history:
+            cid = comic["id"]
+            self._rand_history = [cid]
+            self._rand_pos = 0
+            self._rand_seen = {cid}
+            self._next_rand_id = None
         self._bookmarks = {b["page"] for b in self.db.bookmarks(comic["id"])}
         self._count_next_open = count_read
         n = comic["page_count"]
@@ -678,9 +708,48 @@ class ReaderWidget(QWidget):
         self.schedule()
 
     # ── 권 이동 ───────────────────────────────────────
+    def _random_pool(self) -> list[dict]:
+        if self.playlist:
+            return self.playlist
+        if self._pool_provider:
+            pool = self._pool_provider()
+            if pool:
+                return pool
+        return self.db.all()
+
+    def _pick_next_random(self) -> dict | None:
+        if not self.comic:
+            return None
+        pool = self._random_pool()
+        cur_id = self.comic["id"]
+        if len(pool) <= 1:
+            return None
+        by_id = {c["id"]: c for c in pool}
+        if self._next_rand_id is not None and self._next_rand_id != cur_id and self._next_rand_id in by_id:
+            return by_id[self._next_rand_id]
+        cands = [c for c in pool if c["id"] != cur_id and c["id"] not in self._rand_seen]
+        if not cands:
+            self._rand_seen = {cur_id}
+            cands = [c for c in pool if c["id"] != cur_id]
+        if not cands:
+            return None
+        chosen = random.choice(cands)
+        self._next_rand_id = chosen["id"]
+        return chosen
+
     def _sibling(self, step: int) -> dict | None:
         if not self.comic:
             return None
+        if self.s.random_volume:
+            if step < 0:
+                if self._rand_pos > 0:
+                    cid = self._rand_history[self._rand_pos - 1]
+                    return self.db.get(cid)
+                return None
+            if self._rand_pos + 1 < len(self._rand_history):
+                cid = self._rand_history[self._rand_pos + 1]
+                return self.db.get(cid)
+            return self._pick_next_random()
         sib = self.playlist if self.playlist else self.db.siblings(self.comic)
         ids = [c["id"] for c in sib]
         if self.comic["id"] not in ids:
@@ -706,18 +775,51 @@ class ReaderWidget(QWidget):
     def open_volume(self, step: int):
         sib = self._sibling(step)
         if sib is None:
-            if self.playlist:
-                self.show_toast("플레이리스트의 " + ("마지막" if step > 0 else "첫") + " 권입니다.")
+            if self.s.random_volume:
+                self.show_toast("랜덤 이전 기록이 없습니다." if step < 0 else "이동할 다른 만화가 없습니다.")
+            elif self.playlist:
+                self.show_toast("목록의 " + ("마지막" if step > 0 else "첫") + " 권입니다.")
             else:
                 self.show_toast("이 폴더에 " + ("다음" if step > 0 else "이전") + " 권이 없습니다.")
             return
         self.save_progress()
         sib = self.db.get(sib["id"]) or sib
-        if step > 0:
-            self.open_comic(sib, from_start=True)
+        if self.s.random_volume:
+            if step < 0:
+                self._rand_pos -= 1
+            elif self._rand_pos + 1 < len(self._rand_history):
+                self._rand_pos += 1
+            else:
+                self._rand_history = self._rand_history[: self._rand_pos + 1]
+                self._rand_history.append(sib["id"])
+                self._rand_pos = len(self._rand_history) - 1
+            self._rand_seen.add(sib["id"])
+            self._next_rand_id = None
+            # 랜덤 모드에서는 이전/다음 모두 첫 쪽(또는 이어 읽기)으로 여는 게 자연스럽다
+            self.open_comic(sib, from_start=True, _keep_rand_history=True)
         else:
-            self.open_comic(sib, start=sib["page_count"] - 1)
+            if step > 0:
+                self.open_comic(sib, from_start=True)
+            else:
+                self.open_comic(sib, start=sib["page_count"] - 1)
         self.show_toast(sib["title"], 1500)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.BackButton:
+            self.open_volume(-1)
+            e.accept()
+            return
+        if e.button() == Qt.MouseButton.ForwardButton:
+            self.open_volume(+1)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() in (Qt.MouseButton.BackButton, Qt.MouseButton.ForwardButton):
+            self.mousePressEvent(e)
+            return
+        super().mouseDoubleClickEvent(e)
 
     # ── 입력 ────────────────────────────────────────
     def handle_wheel(self, e) -> bool:
@@ -795,6 +897,8 @@ class ReaderWidget(QWidget):
             self.ask_goto()
         elif k == K.Key_P:
             self.toggle_slideshow()
+        elif k == K.Key_R:
+            self.toggle_random_volume()
         elif k in (K.Key_Comma, K.Key_Period):
             self.set_slide_interval(self.s.slideshow_interval + (1 if k == K.Key_Period else -1))
         elif k == K.Key_Tab:
@@ -866,6 +970,18 @@ class ReaderWidget(QWidget):
         self.canvas.update()
         self.schedule()
         self.show_toast("AI 업스케일 켬" if self.s.upscale_enabled else "AI 업스케일 끔 (일반 보간)")
+
+    def toggle_random_volume(self):
+        self.s.random_volume = not self.s.random_volume
+        self._next_rand_id = None
+        if self.s.random_volume and self.comic and not self._rand_history:
+            cid = self.comic["id"]
+            self._rand_history = [cid]
+            self._rand_pos = 0
+            self._rand_seen = {cid}
+        self._sync_controls()
+        self.show_toast("랜덤 권 넘기기 켬 (] / 마우스 앞으로: 랜덤, [ / 뒤로: 이전)"
+                        if self.s.random_volume else "랜덤 권 넘기기 끔 (순서대로 넘김)")
 
     def toggle_favorite(self):
         if not self.comic:
@@ -999,6 +1115,10 @@ class ReaderWidget(QWidget):
         nv.setCheckable(True)
         nv.setChecked(self.s.slideshow_next_volume)
         nv.toggled.connect(lambda v: setattr(self.s, "slideshow_next_volume", v))
+        rv = m.addAction("랜덤으로 다음 권 넘기기 (R)")
+        rv.setCheckable(True)
+        rv.setChecked(self.s.random_volume)
+        rv.triggered.connect(self.toggle_random_volume)
 
     def _ask_slide_interval(self):
         v, ok = QInputDialog.getDouble(self, "자동 넘김 간격", "몇 초마다 넘길까요?",
@@ -1009,10 +1129,28 @@ class ReaderWidget(QWidget):
 
     def set_fullscreen(self, fs: bool):
         self._fullscreen = fs
-        self.top.setVisible(not fs)
-        self.bottom.setVisible(not fs)
+        vis = True if self.s.pin_reader_bars else (not fs)
+        self.top.setVisible(vis)
+        self.bottom.setVisible(vis)
+
+    def _on_center_click(self):
+        if not self.s.pin_reader_bars:
+            self.toggle_bars()
+
+    def toggle_pin_bars(self):
+        self.s.pin_reader_bars = not self.s.pin_reader_bars
+        if self.s.pin_reader_bars:
+            self.top.setVisible(True)
+            self.bottom.setVisible(True)
+        self._sync_controls()
+        self.show_toast("상·하단 바 고정 켬" if self.s.pin_reader_bars else "상·하단 바 고정 끔 (전체 화면·클릭 시 자동 숨김)")
 
     def toggle_bars(self):
+        if self.s.pin_reader_bars:
+            self.top.setVisible(True)
+            self.bottom.setVisible(True)
+            self.show_toast("상·하단 바가 고정되어 있습니다 (우측 핀 버튼으로 해제)", 1500)
+            return
         vis = not self.top.isVisible()
         self.top.setVisible(vis)
         self.bottom.setVisible(vis)
@@ -1026,6 +1164,8 @@ class ReaderWidget(QWidget):
         self.fit_combo.blockSignals(False)
         self.fit_combo.setEnabled(self.s.page_mode != "webtoon")
         self.up_btn.setChecked(self.s.upscale_enabled)
+        self.shuffle_btn.setChecked(self.s.random_volume)
+        self.pin_btn.setChecked(self.s.pin_reader_bars)
         running = self._slide_timer.isActive()
         iv = f"{self.s.slideshow_interval:g}초"
         self.slide_btn.setText(f"자동 {iv}" if running else "자동 넘김")

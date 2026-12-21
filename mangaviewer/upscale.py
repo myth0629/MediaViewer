@@ -8,6 +8,10 @@ VSR 은 '영상 프레임 1장'을 받는 API 라서, 만화 페이지 1장을 �
 from __future__ import annotations
 
 from contextlib import ExitStack
+import json
+import struct
+import subprocess
+import sys
 
 from PIL import Image, ImageFilter
 
@@ -133,15 +137,121 @@ class VsrUpscaler:
         self._close_effect()
 
 
+def _read_exact(stream, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class RemoteVsrUpscaler:
+    """전용 vsr_env 백그라운드 프로세스로 RTX VSR 실행 (PyInstaller exe 에서도 동작)."""
+
+    name = "RTX VSR"
+    MIN_LONG, MIN_SIDE, MAX_LONG, MAX_SHORT = 640, 360, 3840, 2160
+
+    def __init__(self, python_exe: str, helper_script: str, quality: str = "", strength: float = 1.0):
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        self._proc = subprocess.Popen(
+            [python_exe, "-u", helper_script, quality or "", str(float(strength))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        assert self._proc.stdout is not None and self._proc.stdin is not None
+        line = self._proc.stdout.readline()
+        if not line:
+            self.close()
+            raise RuntimeError("VSR 프로세스가 예기치 않게 종료되었습니다")
+        try:
+            info = json.loads(line.decode("utf-8"))
+        except ValueError as e:
+            self.close()
+            raise RuntimeError(f"VSR 초기화 응답 오류: {e}") from e
+        if not info.get("ok"):
+            self.close()
+            raise RuntimeError(info.get("error") or "VSR 초기화 실패")
+        self.gpu_name: str = info["gpu"]
+        self.quality: str = info["quality"]
+        self.qualities: list[str] = list(info["qualities"])
+        self.strength = float(strength)
+
+    def supports(self, img: Image.Image) -> bool:
+        long_side, short_side = max(img.size), min(img.size)
+        return (self.MIN_LONG <= long_side <= self.MAX_LONG
+                and self.MIN_SIDE <= short_side <= self.MAX_SHORT)
+
+    def upscale(self, img: Image.Image, w: int, h: int) -> Image.Image:
+        if self._proc.poll() is not None:
+            raise RuntimeError("VSR 프로세스가 종료되었습니다")
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        is_gray = 1 if img.mode == "L" else 0
+        src = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        payload = src.tobytes()
+        self._proc.stdin.write(struct.pack("<5I", src.width, src.height, w, h, is_gray))
+        self._proc.stdin.write(payload)
+        self._proc.stdin.flush()
+
+        hdr = _read_exact(self._proc.stdout, 12)
+        if not hdr:
+            raise RuntimeError("VSR 응답을 읽지 못했습니다")
+        ow, oh, och = struct.unpack("<3I", hdr)
+        if ow == 0:
+            err_b = _read_exact(self._proc.stdout, oh) if oh else b""
+            raise RuntimeError((err_b or b"VSR error").decode("utf-8", "replace"))
+        raw = _read_exact(self._proc.stdout, ow * oh * och)
+        if raw is None:
+            raise RuntimeError("VSR 이미지 데이터가 끊겼습니다")
+        return Image.frombytes("L" if och == 1 else "RGB", (ow, oh), raw)
+
+    def close(self):
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(struct.pack("<5I", 0, 0, 0, 0, 0))
+                proc.stdin.flush()
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._proc = None
+
+
 def create_upscaler(backend: str, quality: str = "", strength: float = 1.0):
     """(업스케일러, 상태 메시지, VSR 품질 목록) 반환."""
     if backend in ("auto", "vsr"):
+        # 1) 현재 파이썬 환경에 torch + nvvfx 가 직접 설치된 경우
         try:
             vsr = VsrUpscaler(quality, strength)
             return vsr, f"RTX VSR 사용 중 · {vsr.gpu_name} · {vsr.quality}", vsr.qualities
         except ImportError:
-            reason = "nvidia-vfx / PyTorch 미설치"
+            pass
         except Exception as e:  # 드라이버, GPU 미지원 등
             reason = str(e) or e.__class__.__name__
-        return LanczosUpscaler(), f"VSR 사용 불가({reason}) → Lanczos 로 대체", []
+            return LanczosUpscaler(), f"VSR 사용 불가({reason}) → Lanczos 로 대체", []
+
+        # 2) 앱 내 자동 설치된 전용 vsr_env (%APPDATA%\MangaViewer\vsr_env) 사용
+        from .vsr_runtime import ensure_helper_script, is_vsr_env_installed, vsr_python
+        if is_vsr_env_installed():
+            try:
+                helper = ensure_helper_script()
+                vsr = RemoteVsrUpscaler(str(vsr_python()), str(helper), quality, strength)
+                return vsr, f"RTX VSR 사용 중 · {vsr.gpu_name} · {vsr.quality}", vsr.qualities
+            except Exception as e:
+                reason = str(e) or e.__class__.__name__
+                return LanczosUpscaler(), f"VSR 사용 불가({reason}) → Lanczos 로 대체", []
+
+        return LanczosUpscaler(), "RTX VSR 미설치 (설정 → 업스케일에서 설치 가능) → Lanczos 사용 중", []
     return LanczosUpscaler(), "Lanczos 업스케일 사용 중", []

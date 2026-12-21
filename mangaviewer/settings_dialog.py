@@ -8,11 +8,14 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 from . import __version__, theme
 from .updater import is_frozen
 from .videotools import find_potplayer
+from .vsr_runtime import is_vsr_env_installed
 
 
 class SettingsDialog(QDialog):
     update_requested = Signal()
     help_requested = Signal()
+    vsr_install_requested = Signal()
+    vsr_remove_requested = Signal()
 
     def __init__(self, settings, status: str, qualities: list[str], parent=None):
         super().__init__(parent)
@@ -44,16 +47,32 @@ class SettingsDialog(QDialog):
         self.max_up = QDoubleSpinBox(minimum=1.1, maximum=8.0, singleStep=0.5, value=s.max_upscale)
         self.max_up.setSuffix(" 배까지")
         f.addRow("최대 배율", self.max_up)
-        st = QLabel(status)
-        st.setWordWrap(True)
-        st.setStyleSheet("color: #9aa0a8;")
-        f.addRow("현재 상태", st)
+        self.status_lbl = QLabel(status)
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setMinimumHeight(34)
+        self.status_lbl.setStyleSheet("color: #9aa0a8;")
+        f.addRow("현재 상태", self.status_lbl)
+
+        vsr_row = QHBoxLayout()
+        vsr_row.setSpacing(6)
+        self.vsr_install_btn = QPushButton()
+        self.vsr_install_btn.clicked.connect(self.vsr_install_requested.emit)
+        self.vsr_remove_btn = QPushButton("VSR 삭제")
+        self.vsr_remove_btn.clicked.connect(self.vsr_remove_requested.emit)
+        vsr_row.addWidget(self.vsr_install_btn)
+        vsr_row.addWidget(self.vsr_remove_btn)
+        vsr_row.addStretch()
+        f.addRow("RTX VSR", vsr_row)
+        self._sync_vsr_buttons()
 
         rd = QGroupBox("리더 기본값")
         g = QFormLayout(rd)
         self.cover = QCheckBox("양면 보기에서 첫 쪽(표지)은 혼자 표시")
         self.cover.setChecked(s.cover_alone)
         g.addRow(self.cover)
+        self.pin_bars = QCheckBox("리더 상·하단 바 항상 고정 (전체 화면·클릭 시 숨기지 않음)")
+        self.pin_bars.setChecked(s.pin_reader_bars)
+        g.addRow(self.pin_bars)
         self.webtoon_w = QSpinBox(minimum=300, maximum=3000, singleStep=50, value=s.webtoon_width)
         self.webtoon_w.setSuffix(" px")
         g.addRow("웹툰 모드 폭", self.webtoon_w)
@@ -110,6 +129,25 @@ class SettingsDialog(QDialog):
         lay.addSpacing(4)
         lay.addWidget(buttons)
 
+    def _sync_vsr_buttons(self):
+        installed = is_vsr_env_installed()
+        self.vsr_install_btn.setText("VSR 재설치…" if installed else "RTX VSR 설치 (~2.8GB)…")
+        self.vsr_remove_btn.setVisible(installed)
+
+    def refresh_vsr_state(self, status: str, qualities: list[str]):
+        self.status_lbl.setText(status)
+        cur = self.quality.currentData()
+        self.quality.blockSignals(True)
+        self.quality.clear()
+        self.quality.addItem("자동", "")
+        for q in qualities:
+            self.quality.addItem(q, q)
+        idx = self.quality.findData(cur)
+        self.quality.setCurrentIndex(max(0, idx))
+        self.quality.setEnabled(bool(qualities))
+        self.quality.blockSignals(False)
+        self._sync_vsr_buttons()
+
     def _browse_player(self):
         start = os.path.dirname(self.player.text()) or os.environ.get("ProgramFiles", "")
         path, _ = QFileDialog.getOpenFileName(self, "재생 프로그램 선택", start, "프로그램 (*.exe);;모든 파일 (*)")
@@ -125,6 +163,7 @@ class SettingsDialog(QDialog):
         s.vsr_strength = self.strength.value()
         s.max_upscale = self.max_up.value()
         s.cover_alone = self.cover.isChecked()
+        s.pin_reader_bars = self.pin_bars.isChecked()
         s.webtoon_width = self.webtoon_w.value()
         s.prefetch = self.prefetch.value()
         s.video_player = self.player.text().strip().strip('"')

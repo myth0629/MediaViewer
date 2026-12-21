@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QMainWindow, QMenu,
-                               QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QStackedWidget, QTabBar, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from . import icons, theme
 from .config import Settings
@@ -59,6 +60,7 @@ class MainWindow(QMainWindow):
         self.scanner: Scanner | None = None
         self._latest_release: ReleaseInfo | None = None
         self._update_checker: UpdateChecker | None = None
+        self._settings_dlg: SettingsDialog | None = None
 
         # 멀티 만화 탭 상태 (단일 ReaderWidget 공유 → 메모리·CUDA 안전)
         self._next_tab_id = 1
@@ -68,7 +70,9 @@ class MainWindow(QMainWindow):
 
         self.library = LibraryWidget(self.db, self.settings)
         self.videos = VideoLibraryWidget(self.db, self.settings)
-        self.reader = ReaderWidget(self.db, self.settings, self.worker)
+        self.reader = ReaderWidget(
+            self.db, self.settings, self.worker, pool_provider=self.library.visible_comics
+        )
 
         # 상단 브라우저형 탭 스트립
         self.tab_strip = QFrame(objectName="mainTabStrip")
@@ -154,6 +158,8 @@ class MainWindow(QMainWindow):
         self.upscale_status = msg
         self.vsr_qualities = qualities
         self.reader.on_upscaler_status(msg)
+        if self._settings_dlg is not None:
+            self._settings_dlg.refresh_vsr_state(msg, qualities)
         self.statusBar().showMessage(msg, 8000)
 
     def rescan(self):
@@ -447,13 +453,58 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, self.upscale_status, self.vsr_qualities, self)
         dlg.update_requested.connect(self.open_updater)
         dlg.help_requested.connect(self.open_help)
-        if dlg.exec():
-            if dlg.apply(self.settings):
-                self.upscale_status = "업스케일러 다시 준비 중…"
-            self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
-                                  self.settings.vsr_strength, self.settings.max_upscale)
-            self.videos.update_player_label()
-            self.settings.save()
+        dlg.vsr_install_requested.connect(self._install_vsr)
+        dlg.vsr_remove_requested.connect(self._remove_vsr)
+        self._settings_dlg = dlg
+        try:
+            if dlg.exec():
+                if dlg.apply(self.settings):
+                    self.upscale_status = "업스케일러 다시 준비 중…"
+                self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
+                                      self.settings.vsr_strength, self.settings.max_upscale)
+                self.videos.update_player_label()
+                self.settings.save()
+        finally:
+            self._settings_dlg = None
+
+    def _install_vsr(self):
+        from .vsr_runtime import VsrInstallDialog
+        parent = self._settings_dlg or self
+        dlg = VsrInstallDialog(parent)
+        dlg.installed.connect(self._on_vsr_installed)
+        dlg.exec()
+
+    def _on_vsr_installed(self):
+        self.settings.upscale_enabled = True
+        if self.settings.upscale_backend == "lanczos":
+            self.settings.upscale_backend = "auto"
+        self.settings.save()
+        self.upscale_status = "RTX VSR 초기화 중…"
+        if self._settings_dlg is not None:
+            self._settings_dlg.refresh_vsr_state(self.upscale_status, [])
+        self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
+                              self.settings.vsr_strength, self.settings.max_upscale)
+
+    def _remove_vsr(self):
+        from .vsr_runtime import remove_vsr_env
+        parent = self._settings_dlg or self
+        ans = QMessageBox.question(
+            parent,
+            "RTX VSR 삭제",
+            "설치된 RTX VSR 전용 런타임을 삭제할까요?\n"
+            "(디스크 공간 약 4~5GB가 확보되며, 이후 언제든 다시 설치할 수 있습니다)",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.worker.release_upscaler()
+        try:
+            remove_vsr_env()
+        except OSError as e:
+            QMessageBox.warning(parent, "삭제 실패", f"일부 파일을 삭제하지 못했습니다:\n{e}")
+            return
+        self.worker.configure(self.settings.upscale_backend, self.settings.vsr_quality,
+                              self.settings.vsr_strength, self.settings.max_upscale)
+        self.statusBar().showMessage("RTX VSR 런타임을 삭제했습니다", 5000)
 
     def _check_updates_silently(self):
         self._update_checker = UpdateChecker()

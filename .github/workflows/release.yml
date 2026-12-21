@@ -47,8 +47,22 @@ jobs:
           }
           & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\MangaViewer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: softprops/action-gh-release@v2
+      - name: Extract Release Notes
+        id: notes
         if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $env:REL_TAG = "${{ steps.ver.outputs.tag }}"
+          python -c "import os, pathlib, re; tag = os.environ['REL_TAG']; text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8') if pathlib.Path('CHANGELOG.md').exists() else ''; m = re.search(rf'^##\s+{re.escape(tag)}\b.*?\n(.*?)(?=^##\s+|\Z)', text, re.M | re.S); body = m.group(1).strip().strip('-').strip() if m else ''; pathlib.Path('release_notes.md').write_text(body + '\n', encoding='utf-8') if body else None; open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8').write(f'has_notes={str(bool(body)).lower()}\n')"
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') && steps.notes.outputs.has_notes == 'true'
+        with:
+          files: |
+            MangaViewer-Setup-v*.exe
+            MangaViewer-*-win64.zip
+          body_path: release_notes.md
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') && steps.notes.outputs.has_notes != 'true'
         with:
           files: |
             MangaViewer-Setup-v*.exe
