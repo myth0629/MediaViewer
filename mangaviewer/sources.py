@@ -19,7 +19,18 @@ _num_re = re.compile(r"(\d+)")
 
 def natural_key(s: str):
     """'10화' 가 '2화' 뒤에 오도록 숫자를 숫자로 비교."""
-    return [int(t) if t.isdigit() else t.casefold() for t in _num_re.split(s)]
+    # isdigit() 은 ①·² 같은 글자도 True 라서 int() 가 실패한다. \d 와 같은 범위인 isdecimal() 사용.
+    return [int(t) if t.isdecimal() else t.casefold() for t in _num_re.split(s)]
+
+
+def is_under(path: str, dirs) -> bool:
+    """path 가 dirs 중 하나이거나 그 아래에 있으면 True (대소문자·구분자 정규화)."""
+    p = os.path.normcase(os.path.normpath(path))
+    for d in dirs:
+        d = os.path.normcase(os.path.normpath(d))
+        if p == d or p.startswith(d.rstrip(os.sep) + os.sep):
+            return True
+    return False
 
 
 def is_image_name(name: str) -> bool:

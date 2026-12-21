@@ -10,11 +10,16 @@ from PySide6.QtCore import QObject, Signal
 
 from .db import Database
 from .meta import auto_meta
-from .sources import ARCHIVE_EXTS, is_image_name, open_source
+from .sources import ARCHIVE_EXTS, is_image_name, is_under, open_source
 
 
-def _iter_comics(root: str):
-    for dirpath, dirnames, filenames in os.walk(root):
+def _iter_comics(root: str, failed: list[str] | None = None):
+    """failed 를 넘기면 읽지 못한 폴더 경로를 모은다 (os.walk 는 기본으로 오류를 조용히 넘김)."""
+    def onerror(e: OSError):
+        if failed is not None:
+            failed.append(e.filename or root)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__MACOSX"]
         has_images = False
         for name in filenames:
@@ -78,7 +83,8 @@ class Scanner(QObject):
                 known = db.scan_state_under(root)
                 authors = db.known_authors()
                 seen = set()
-                for path, kind in _iter_comics(root):
+                failed_dirs: list[str] = []
+                for path, kind in _iter_comics(root, failed_dirs):
                     if self._stop:
                         return
                     seen.add(path)
@@ -106,7 +112,11 @@ class Scanner(QObject):
                         flush()
                         self.progress.emit(f"스캔 중… {changed}권 ({title})")
                 flush()
-                gone = [p for p in known if p not in seen]
+                # 잠깐 못 읽은 폴더(NAS·USB 끊김, 권한 문제) 아래의 권은 지우지 않는다.
+                # 지우면 진행률·즐겨찾기·태그·북마크·플레이리스트까지 함께 사라진다.
+                gone = [p for p in known if p not in seen and not is_under(p, failed_dirs)]
+                if failed_dirs:
+                    self.progress.emit(f"읽지 못한 폴더 {len(failed_dirs)}개는 이번 스캔에서 건너뜀")
                 if gone:
                     db.delete_paths(gone)
                     db.commit()
