@@ -307,3 +307,24 @@ def test_remote_vsr_protocol(tmp_path):
         assert gray_out.mode == "L" and gray_out.size == (128, 96)
     finally:
         up.close()
+
+
+def test_video_position_and_vsr_filter(tmp_path):
+    from mangaviewer.db import Database
+    from mangaviewer.mpv_runtime import build_vsr_vf
+
+    assert build_vsr_vf(2.0) == "d3d11vpp=scale=2:scaling-mode=nvidia"
+    assert build_vsr_vf(1.5) == "d3d11vpp=scale=1.5:scaling-mode=nvidia"
+
+    db = Database(str(tmp_path / "vp.db"))
+    try:
+        db.upsert_video("/v.mp4", "/", "v", "", 1000, 1.0)
+        db.commit()
+        v = db.get_video_by_path("/v.mp4")
+        assert v["last_position"] == 0
+        db.set_video_position(v["id"], 123.5)
+        assert db.get_video(v["id"])["last_position"] == 123.5
+        db.set_video_watched(v["id"], False)
+        assert db.get_video(v["id"])["last_position"] == 0
+    finally:
+        db.close()

@@ -115,6 +115,9 @@ class Database:
         if "read_count" not in cols:
             self.conn.execute("ALTER TABLE comics ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0")
             self.conn.execute("UPDATE comics SET read_count = 1 WHERE last_read IS NOT NULL")
+        vcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(videos)")}
+        if "last_position" not in vcols:
+            self.conn.execute("ALTER TABLE videos ADD COLUMN last_position REAL NOT NULL DEFAULT 0")
 
     def close(self):
         self.conn.close()
@@ -260,6 +263,14 @@ class Database:
         r = self.conn.execute("SELECT * FROM videos WHERE path=?", (path,)).fetchone()
         return dict(r) if r else None
 
+    def get_video(self, video_id: int) -> dict | None:
+        r = self.conn.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone()
+        return dict(r) if r else None
+
+    def set_video_position(self, vid: int, pos: float):
+        self.conn.execute("UPDATE videos SET last_position=? WHERE id=?", (max(0.0, float(pos)), vid))
+        self.conn.commit()
+
     def delete_video_paths(self, paths):
         paths = list(paths)
         if not paths:
@@ -291,7 +302,7 @@ class Database:
             self.conn.execute("UPDATE videos SET play_count=MAX(play_count,1), "
                               "last_played=COALESCE(last_played, ?) WHERE id=?", (time.time(), vid))
         else:
-            self.conn.execute("UPDATE videos SET play_count=0, last_played=NULL WHERE id=?", (vid,))
+            self.conn.execute("UPDATE videos SET play_count=0, last_played=NULL, last_position=0 WHERE id=?", (vid,))
         self.conn.commit()
 
     def set_video_thumb_pos(self, vid: int, pos: float):

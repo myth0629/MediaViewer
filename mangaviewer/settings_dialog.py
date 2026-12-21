@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPushButton, QSpinBox, QVBoxLayout)
 
 from . import __version__, theme
+from .mpv_runtime import is_mpv_installed
 from .updater import is_frozen
 from .videotools import find_potplayer
 from .vsr_runtime import is_vsr_env_installed
@@ -16,6 +17,8 @@ class SettingsDialog(QDialog):
     help_requested = Signal()
     vsr_install_requested = Signal()
     vsr_remove_requested = Signal()
+    mpv_install_requested = Signal()
+    mpv_remove_requested = Signal()
 
     def __init__(self, settings, status: str, qualities: list[str], parent=None):
         super().__init__(parent)
@@ -89,6 +92,40 @@ class SettingsDialog(QDialog):
 
         vd = QGroupBox("영상")
         h = QFormLayout(vd)
+        self.video_builtin = QCheckBox("앱 내장 플레이어 사용 (libmpv · NVIDIA RTX VSR 지원)")
+        self.video_builtin.setChecked(s.video_use_builtin)
+        h.addRow(self.video_builtin)
+
+        vvsr_row = QHBoxLayout()
+        vvsr_row.setSpacing(8)
+        self.video_vsr = QCheckBox("영상 RTX VSR 사용")
+        self.video_vsr.setChecked(s.video_vsr_enabled)
+        self.video_vsr_scale = QComboBox()
+        self.video_vsr_scale.addItem("1.5× (가벼움)", 1.5)
+        self.video_vsr_scale.addItem("2.0× (추천)", 2.0)
+        self.video_vsr_scale.setCurrentIndex(0 if s.video_vsr_scale < 1.75 else 1)
+        self.video_auto_next = QCheckBox("다음 영상 자동 재생")
+        self.video_auto_next.setChecked(s.video_auto_next)
+        vvsr_row.addWidget(self.video_vsr)
+        vvsr_row.addWidget(self.video_vsr_scale)
+        vvsr_row.addWidget(self.video_auto_next)
+        vvsr_row.addStretch()
+        h.addRow("내장 옵션", vvsr_row)
+
+        mpv_row = QHBoxLayout()
+        mpv_row.setSpacing(6)
+        self.mpv_install_btn = QPushButton()
+        self.mpv_install_btn.clicked.connect(self.mpv_install_requested.emit)
+        self.mpv_remove_btn = QPushButton("libmpv 삭제")
+        self.mpv_remove_btn.clicked.connect(self.mpv_remove_requested.emit)
+        self.mpv_status_lbl = QLabel()
+        self.mpv_status_lbl.setStyleSheet("color: #9aa0a8;")
+        mpv_row.addWidget(self.mpv_install_btn)
+        mpv_row.addWidget(self.mpv_remove_btn)
+        mpv_row.addWidget(self.mpv_status_lbl, 1)
+        h.addRow("libmpv", mpv_row)
+        self._sync_mpv_buttons()
+
         row = QHBoxLayout()
         self.player = QLineEdit(s.video_player)
         detected = find_potplayer()
@@ -97,8 +134,8 @@ class SettingsDialog(QDialog):
         browse.clicked.connect(self._browse_player)
         row.addWidget(self.player, 1)
         row.addWidget(browse)
-        h.addRow("재생 프로그램", row)
-        hint = QLabel("비워 두면 팟플레이어를 자동으로 찾습니다. VLC·MPC 등 다른 플레이어 exe 를 지정해도 됩니다.")
+        h.addRow("외부 플레이어", row)
+        hint = QLabel("외부 플레이어는 내장 플레이어를 끄거나 우클릭 '외부 플레이어로 열기' 시 사용됩니다.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #9aa0a8;")
         h.addRow(hint)
@@ -141,6 +178,15 @@ class SettingsDialog(QDialog):
         self.vsr_install_btn.setText("VSR 재설치…" if installed else "RTX VSR 설치 (~2.8GB)…")
         self.vsr_remove_btn.setVisible(installed)
 
+    def _sync_mpv_buttons(self):
+        installed = is_mpv_installed()
+        self.mpv_install_btn.setText("libmpv 업데이트/재설치…" if installed else "libmpv 설치 (~35MB)…")
+        self.mpv_remove_btn.setVisible(installed)
+        self.mpv_status_lbl.setText("설치됨" if installed else "미설치")
+
+    def refresh_mpv_state(self):
+        self._sync_mpv_buttons()
+
     def refresh_vsr_state(self, status: str, qualities: list[str]):
         self.status_lbl.setText(status)
         cur = self.quality.currentData()
@@ -175,6 +221,10 @@ class SettingsDialog(QDialog):
         s.webtoon_width = self.webtoon_w.value()
         s.prefetch = self.prefetch.value()
         s.wheel_scroll_speed = self.scroll_speed.value()
+        s.video_use_builtin = self.video_builtin.isChecked()
+        s.video_vsr_enabled = self.video_vsr.isChecked()
+        s.video_vsr_scale = float(self.video_vsr_scale.currentData() or 2.0)
+        s.video_auto_next = self.video_auto_next.isChecked()
         s.video_player = self.player.text().strip().strip('"')
         s.check_updates_on_start = self.check_updates.isChecked()
         return before != (s.upscale_backend, s.vsr_quality, s.vsr_strength)

@@ -42,6 +42,7 @@ class Settings:
     slideshow_next_volume: bool = True # 권이 끝나면 다음 권으로 이어서
     random_volume: bool = False        # 다음 권 넘길 때 랜덤으로 이동 (셔플)
     pin_reader_bars: bool = False      # 리더 상·하단 바 고정 (전체 화면·클릭 시 숨기지 않음)
+    reader_thumbs_open: bool = False   # 리더 페이지 미리보기 사이드바 열림 여부
 
     # 업스케일
     upscale_enabled: bool = True
@@ -52,7 +53,12 @@ class Settings:
     max_upscale: float = 4.0           # 이 배율 이상은 업스케일하지 않음
 
     # 영상
-    video_player: str = ""             # 비우면 팟플레이어 자동 감지 → 없으면 윈도우 기본 프로그램
+    video_use_builtin: bool = True     # 내장 플레이어(libmpv · RTX VSR 지원) 사용
+    video_vsr_enabled: bool = True     # 내장 플레이어 NVIDIA RTX VSR 활성화
+    video_vsr_scale: float = 2.0       # RTX VSR 배율 (1.5 또는 2.0)
+    video_volume: int = 80             # 내장 플레이어 기본 볼륨 (0~130)
+    video_auto_next: bool = True       # 영상이 끝나면 목록의 다음 영상 자동 재생
+    video_player: str = ""             # 외부 플레이어 지정 (비우면 팟플레이어 자동 감지)
     video_view_mode: str = "grid"
     video_thumb_size: int = 260
     video_sort_key: str = "title"

@@ -6,7 +6,7 @@ import random
 import time
 from datetime import datetime
 
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QSize,
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize,
                             QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygon, QShortcut)
@@ -443,10 +443,9 @@ class VideoDelegate(QStyledItemDelegate):
             st = self._star_rect(t)
             p.setPen(QPen(QColor(255, 255, 255, 28), 1))
             p.setBrush(QColor(12, 14, 18, 175))
-            p.drawEllipse(st)
-            p.setPen(theme.ACCENT if v["favorite"] else QColor(255, 255, 255, 185))
-            p.setFont(self.f_star)
-            p.drawText(st, Qt.AlignmentFlag.AlignCenter, "★" if v["favorite"] else "☆")
+            p.drawEllipse(QRectF(st))
+            icons.draw_star(p, QRectF(st), bool(v["favorite"]),
+                            theme.ACCENT if v["favorite"] else QColor(255, 255, 255, 185), radius=7.4)
         if selected:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(theme.ACCENT, 2))
@@ -486,6 +485,9 @@ class VideoLibraryWidget(QWidget):
     status_message = Signal(str)
     settings_requested = Signal()
     update_requested = Signal()
+    open_video_requested = Signal(dict, object)            # video, playlist
+    open_video_background_requested = Signal(dict, object) # video, playlist
+    videos_deleted = Signal(list)                          # video_ids
 
     def __init__(self, db: Database, settings, parent=None):
         super().__init__(parent)
@@ -1107,6 +1109,13 @@ class VideoLibraryWidget(QWidget):
     def eventFilter(self, obj, ev):
         if obj is self.grid.viewport():
             et = ev.type()
+            if et == QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.MiddleButton:
+                idx = self.grid.indexAt(ev.position().toPoint())
+                if idx.isValid():
+                    v = idx.data(ROLE)
+                    if v and self.s.video_use_builtin:
+                        self.open_video_background_requested.emit(v, self.visible_videos())
+                        return True
             if et == QEvent.Type.Wheel and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.size_slider.setValue(self.size_slider.value() + (16 if ev.angleDelta().y() > 0 else -16))
                 return True
@@ -1173,14 +1182,40 @@ class VideoLibraryWidget(QWidget):
             view.scrollTo(idx)
             self.play_items([v])
 
+    def visible_videos(self) -> list[dict]:
+        """현재 필터·정렬된 화면 표시 순서 그대로 영상 목록을 반환."""
+        out = []
+        for r in range(self.proxy.rowCount()):
+            v = self.proxy.index(r, C_TITLE).data(ROLE)
+            if v:
+                out.append(v)
+        return out
+
+    def on_video_played(self, vid: int, play_count: int, last_played: float):
+        self.model.update(vid, play_count=play_count, last_played=last_played)
+        if self.model.sort_key in ("played", "views"):
+            self.model.resort()
+        self._sidebar_timer.start()
+
+    def on_video_position(self, vid: int, pos: float):
+        self.model.update(vid, last_position=pos)
+
+    def on_video_favorite(self, vid: int, fav: bool):
+        self.model.update(vid, favorite=int(fav))
+        self._sidebar_timer.start()
+
     def _on_trashed_paths(self, paths: list[str]):
         if not paths:
             return
+        pset = set(paths)
+        gone_ids = [v["id"] for v in self.model.rows if v["path"] in pset]
         self.db.delete_video_paths(paths)
         self.db.commit()
         self.model.remove_paths(paths)
         self._rebuild_sidebar()
         self._update_stack()
+        if gone_ids:
+            self.videos_deleted.emit(gone_ids)
 
     def trash_selected(self, items: list[dict] | None = None):
         from .fileops import move_to_trash
@@ -1220,17 +1255,31 @@ class VideoLibraryWidget(QWidget):
         self.play_items(sel if v in sel and len(sel) > 1 else [v])
 
     def update_player_label(self):
+        if self.s.video_use_builtin:
+            from .mpv_runtime import is_mpv_installed
+            if is_mpv_installed():
+                tag = f"내장 · RTX VSR ×{self.s.video_vsr_scale:g}" if self.s.video_vsr_enabled else "내장 (libmpv)"
+                self.player_label.setText(f"재생: {tag}")
+                self.player_label.setToolTip("앱 내장 libmpv 플레이어로 탭에서 바로 재생합니다 (설정에서 변경 가능)")
+            else:
+                self.player_label.setText("재생: 내장 (설치 필요)")
+                self.player_label.setToolTip("영상을 열거나 설정 → 영상에서 libmpv 를 1회 설치하세요")
+            return
         player = resolve_player(self.s.video_player)
         self.player_label.setText(f"재생: {os.path.basename(player) if player else '기본 프로그램'}")
         self.player_label.setToolTip(player or "윈도우에 연결된 기본 동영상 프로그램으로 엽니다")
 
-    def play_items(self, items: list[dict]):
+    def play_items(self, items: list[dict], force_external: bool = False):
         items = [v for v in items if v]
         if not items:
             return
         missing = [v for v in items if not os.path.exists(v["path"])]
         if missing:
             self.status_message.emit(f"파일이 없습니다: {missing[0]['path']}")
+            return
+        if not force_external and self.s.video_use_builtin:
+            pl = items if len(items) > 1 else self.visible_videos()
+            self.open_video_requested.emit(items[0], pl)
             return
         try:
             how = play([v["path"] for v in items], self.s.video_player)
@@ -1448,9 +1497,19 @@ class VideoLibraryWidget(QWidget):
         m = QMenu(self)
         if len(items) > 1:
             m.addAction(f"선택한 {len(items)}개 재생 (재생목록)", lambda: self.play_items(items))
+            if self.s.video_use_builtin:
+                m.addAction(f"외부 플레이어로 {len(items)}개 재생", lambda: self.play_items(items, force_external=True))
         else:
             m.addAction("재생", lambda: self.play_items(items))
-            m.addAction("다른 기본 프로그램으로 열기",
+            if self.s.video_use_builtin:
+                m.addAction("백그라운드 새 탭에서 열기",
+                            lambda: self.open_video_background_requested.emit(clicked, self.visible_videos()))
+                m.addAction("외부 플레이어(팟플레이어)로 열기",
+                            lambda: self.play_items(items, force_external=True))
+            else:
+                m.addAction("내장 플레이어로 재생 (RTX VSR)",
+                            lambda: self.open_video_requested.emit(clicked, self.visible_videos()))
+            m.addAction("윈도우 기본 프로그램으로 열기",
                         lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(clicked["path"])))
         m.addSeparator()
         if len(items) == 1:

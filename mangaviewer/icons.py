@@ -47,6 +47,31 @@ def app_pixmap(size: int = 64) -> QPixmap:
     return QPixmap()
 
 
+def draw_star(p: QPainter, rect: QRectF, filled: bool, color: QColor, radius: float | None = None):
+    """사각형의 시각적 정중앙에 5각 별을 그린다 (폰트 글리프 오프셋 제거)."""
+    r_out = radius if radius is not None else min(rect.width(), rect.height()) * 0.34
+    r_in = r_out * 0.44
+    cx = rect.center().x()
+    # 5각 별은 위 꼭짓점(-r_out)과 아래 두 꼭짓점(+r_out*cos36°)의 비대칭을 보정해야 정중앙으로 보임
+    cy = rect.center().y() + r_out * 0.095
+    pts = []
+    for i in range(10):
+        r = r_out if i % 2 == 0 else r_in
+        a = -math.pi / 2 + i * math.pi / 5
+        pts.append(QPointF(cx + r * math.cos(a), cy + r * math.sin(a)))
+    path = QPainterPath()
+    path.moveTo(pts[0])
+    for pt in pts[1:]:
+        path.lineTo(pt)
+    path.closeSubpath()
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QPen(color, max(1.2, r_out * 0.2), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(color if filled else Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.restore()
+
+
 # ── 벡터 아이콘 (24×24 좌표계, 1.75px 스트로크) ─────────────
 def _draw_glyph(p: QPainter, name: str, color: QColor):
     pen = QPen(color, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -155,7 +180,7 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         for i in range(10):
             r = 8.4 if i % 2 == 0 else 3.7
             a = -math.pi / 2 + i * math.pi / 5
-            pts.append(QPointF(12 + r * math.cos(a), 12.3 + r * math.sin(a)))
+            pts.append(QPointF(12.0 + r * math.cos(a), 12.8 + r * math.sin(a)))
         path = QPainterPath()
         path.moveTo(pts[0])
         for pt in pts[1:]:
@@ -315,6 +340,62 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         p.drawLine(QPointF(18.5, 8.5), QPointF(13.5, 13.5))
         p.drawLine(QPointF(8.0, 9.5), QPointF(14.5, 16.0))
         p.drawLine(QPointF(11.0, 13.0), QPointF(5.0, 19.0))
+
+    elif name == "volume":
+        path = QPainterPath()
+        path.moveTo(4.5, 9.5)
+        path.lineTo(8.5, 9.5)
+        path.lineTo(13.2, 5.5)
+        path.lineTo(13.2, 18.5)
+        path.lineTo(8.5, 14.5)
+        path.lineTo(4.5, 14.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawArc(QRectF(14.0, 8.2, 4.2, 7.6), -55 * 16, 110 * 16)
+        p.drawArc(QRectF(15.6, 5.8, 5.6, 12.4), -55 * 16, 110 * 16)
+
+    elif name == "volume_mute":
+        path = QPainterPath()
+        path.moveTo(4.5, 9.5)
+        path.lineTo(8.5, 9.5)
+        path.lineTo(13.2, 5.5)
+        path.lineTo(13.2, 18.5)
+        path.lineTo(8.5, 14.5)
+        path.lineTo(4.5, 14.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(16.0, 9.2), QPointF(20.6, 14.8))
+        p.drawLine(QPointF(20.6, 9.2), QPointF(16.0, 14.8))
+
+    elif name == "repeat":
+        p.drawArc(QRectF(4.6, 5.5, 14.8, 13.0), 30 * 16, 145 * 16)
+        p.drawLine(QPointF(16.5, 4.2), QPointF(19.4, 6.8))
+        p.drawLine(QPointF(16.2, 8.6), QPointF(19.4, 6.8))
+        p.drawArc(QRectF(4.6, 5.5, 14.8, 13.0), 210 * 16, 145 * 16)
+        p.drawLine(QPointF(7.5, 19.8), QPointF(4.6, 17.2))
+        p.drawLine(QPointF(7.8, 15.4), QPointF(4.6, 17.2))
+
+    elif name == "subtitles":
+        p.drawRoundedRect(QRectF(3.5, 5.5, 17.0, 13.0), 2.5, 2.5)
+        p.drawLine(QPointF(7.0, 13.0), QPointF(11.5, 13.0))
+        p.drawLine(QPointF(14.0, 13.0), QPointF(17.0, 13.0))
+        p.drawLine(QPointF(7.0, 15.8), QPointF(10.0, 15.8))
+        p.drawLine(QPointF(12.2, 15.8), QPointF(17.0, 15.8))
+
+    elif name == "external":
+        p.drawLine(QPointF(14.0, 5.0), QPointF(19.0, 5.0))
+        p.drawLine(QPointF(19.0, 5.0), QPointF(19.0, 10.0))
+        p.drawLine(QPointF(11.5, 12.5), QPointF(19.0, 5.0))
+        path = QPainterPath()
+        path.moveTo(11.5, 6.0)
+        path.lineTo(6.5, 6.0)
+        path.quadTo(5.0, 6.0, 5.0, 7.5)
+        path.lineTo(5.0, 17.5)
+        path.quadTo(5.0, 19.0, 6.5, 19.0)
+        path.lineTo(16.5, 19.0)
+        path.quadTo(18.0, 19.0, 18.0, 17.5)
+        path.lineTo(18.0, 12.5)
+        p.drawPath(path)
 
 
 def _render_pm(name: str, color: str, size: int) -> QPixmap:

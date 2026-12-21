@@ -8,17 +8,86 @@ from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, Q
                             QSize, QSizeF, Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
-                               QInputDialog, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QInputDialog, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider,
+                               QStyle, QStyleOptionSlider, QToolButton, QToolTip, QVBoxLayout,
+                               QWidget)
 
 from . import icons, theme
 from .cache import ByteLRU
 from .db import Database
 from .pageworker import PageWorker
+from .reader_thumbs import PageThumbSidebar
 
 DEFAULT_SIZE = (1000, 1414)
 READER_BG = QColor("#0b0c0f")
 _KEEP_PLAYLIST = object()
+
+
+class PageSlider(QSlider):
+    """클릭한 위치의 페이지로 바로 이동하는 슬라이더 (오른쪽→왼쪽 반전 모드 정확히 지원)."""
+
+    page_chosen = Signal(int)     # 1-based page number
+    page_hovered = Signal(int)    # 드래그 중 미리보기 번호
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dragging = False
+
+    def _val_at(self, x: float) -> int:
+        lo, hi = self.minimum(), self.maximum()
+        if hi <= lo:
+            return lo
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self
+        )
+        w = max(1, groove.width())
+        ratio = max(0.0, min(1.0, (x - groove.left()) / w))
+        if self.invertedAppearance():
+            ratio = 1.0 - ratio
+        return lo + int(round(ratio * (hi - lo)))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            v = self._val_at(e.position().x())
+            self.blockSignals(True)
+            self.setValue(v)
+            self.blockSignals(False)
+            self.page_hovered.emit(v)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        v = self._val_at(e.position().x())
+        if self.maximum() > self.minimum():
+            QToolTip.showText(self.mapToGlobal(QPoint(int(e.position().x()), -28)),
+                              f"{v} / {self.maximum()}쪽", self)
+        if self._dragging:
+            self.blockSignals(True)
+            self.setValue(v)
+            self.blockSignals(False)
+            self.page_hovered.emit(v)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            v = self._val_at(e.position().x())
+            self.blockSignals(True)
+            self.setValue(v)
+            self.blockSignals(False)
+            self.page_chosen.emit(v)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
 
 
 class PageCanvas(QWidget):
@@ -213,6 +282,9 @@ class ReaderWidget(QWidget):
         tl.addWidget(self.bm_btn)
         self.fav_btn = self._btn("", self.toggle_favorite, "즐겨찾기 (S)", icon_name="star")
         tl.addWidget(self.fav_btn)
+        self.thumbs_btn = self._btn("", self.toggle_thumbs, "모든 페이지 미리보기 사이드바 (T)",
+                                    checkable=True, icon_name="grid")
+        tl.addWidget(self.thumbs_btn)
         self.pin_btn = self._btn("", self.toggle_pin_bars,
                                  "상·하단 바 고정 (켜면 전체 화면·가운데 클릭 시 숨기지 않음)",
                                  checkable=True, icon_name="pin")
@@ -245,11 +317,9 @@ class ReaderWidget(QWidget):
         bl.setSpacing(8)
         self.prev_vol = self._btn("", lambda: self.open_volume(-1), "이전 권 ([ / 마우스 뒤로)", icon_name="prev_vol")
         self.next_vol = self._btn("", lambda: self.open_volume(+1), "다음 권 (] / 마우스 앞으로)", icon_name="next_vol")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.slider.setTracking(False)
-        self.slider.valueChanged.connect(lambda v: self.goto_page(v - 1))
-        self.slider.sliderMoved.connect(lambda v: self.page_label.setText(f"{v} / {len(self.sizes)}"))
+        self.slider = PageSlider(self)
+        self.slider.page_chosen.connect(lambda v: self.goto_page(v - 1))
+        self.slider.page_hovered.connect(lambda v: self.page_label.setText(f"{v} / {len(self.sizes)}"))
         self.page_label = QLabel(objectName="pagePill")
         self.page_label.setMinimumWidth(84)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -265,11 +335,23 @@ class ReaderWidget(QWidget):
         bl.addWidget(self.page_label)
         bl.addWidget(self.method_label)
 
+        # 본문: 좌측 페이지 미리보기 사이드바(토글) + 페이지 캔버스
+        self.thumb_panel = PageThumbSidebar(self)
+        self.thumb_panel.setVisible(bool(self.s.reader_thumbs_open))
+        self.thumb_panel.page_selected.connect(self._on_thumb_page_selected)
+        self.thumb_panel.close_requested.connect(self.toggle_thumbs)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.thumb_panel)
+        body.addWidget(self.scroll, 1)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.top)
-        lay.addWidget(self.scroll, 1)
+        lay.addLayout(body, 1)
         lay.addWidget(self.bottom)
 
         self.toast = QLabel(self, objectName="toast")
@@ -343,6 +425,7 @@ class ReaderWidget(QWidget):
         self.title.setText(comic["title"] + (f"   ·   {comic['series']}" if comic["series"] else ""))
         self._rebuild_spreads()
         self.cur_spread = self.spread_of[self.page] if self.spread_of else 0
+        self.thumb_panel.set_comic(comic["path"], n, self.page, self._bookmarks)
         self.relayout(scroll_to="page")
         self._sync_controls()
         self.comic_changed.emit(self.comic)
@@ -366,7 +449,11 @@ class ReaderWidget(QWidget):
         self.rendered.clear()
         self.rects = []
         self.tops = []
+        self.thumb_panel.release()
         self.canvas.setFixedSize(1, 1)
+
+    def shutdown(self):
+        self.thumb_panel.shutdown()
 
     def save_progress(self):
         self._save_timer.stop()
@@ -395,6 +482,7 @@ class ReaderWidget(QWidget):
             self.sizes = [(0, 0)] * n
             self.page = min(self.page, max(0, n - 1))
             self._rebuild_spreads()
+            self.thumb_panel.set_page_count(n)
             self.relayout(scroll_to="page")
             self._sync_controls()
 
@@ -639,6 +727,7 @@ class ReaderWidget(QWidget):
         label = "-".join(str(p + 1) for p in sorted(pages)) if self.s.page_mode == "double" else str(page + 1)
         self.page_label.setText(f"{label} / {len(self.sizes)}")
         self._sync_bookmark_btn()
+        self.thumb_panel.set_current_page(page)
         if changed:
             self._save_timer.start()
             if self._slide_timer.isActive() and not self._slide_ticking:
@@ -947,6 +1036,8 @@ class ReaderWidget(QWidget):
                 self.toggle_bookmark()
         elif k == K.Key_G:
             self.ask_goto()
+        elif k == K.Key_T:
+            self.toggle_thumbs()
         elif k == K.Key_P:
             self.toggle_slideshow()
         elif k == K.Key_R:
@@ -1058,6 +1149,7 @@ class ReaderWidget(QWidget):
         else:
             self._bookmarks.discard(self.page)
         self._sync_bookmark_btn()
+        self.thumb_panel.set_bookmarks(self._bookmarks)
         self.show_toast(f"{self.page + 1}쪽 북마크 추가" if added else f"{self.page + 1}쪽 북마크 해제", 1500)
 
     def show_bookmarks_menu(self):
@@ -1091,6 +1183,7 @@ class ReaderWidget(QWidget):
         self.db.clear_bookmarks(self.comic["id"])
         self._bookmarks.clear()
         self._sync_bookmark_btn()
+        self.thumb_panel.set_bookmarks(self._bookmarks)
         self.show_toast("이 권의 북마크를 모두 지웠습니다", 1500)
 
     def ask_goto(self):
@@ -1189,6 +1282,16 @@ class ReaderWidget(QWidget):
         if not self.s.pin_reader_bars:
             self.toggle_bars()
 
+    def toggle_thumbs(self):
+        self.s.reader_thumbs_open = not self.s.reader_thumbs_open
+        self.thumb_panel.setVisible(self.s.reader_thumbs_open)
+        self._sync_controls()
+        self.setFocus()
+
+    def _on_thumb_page_selected(self, page: int):
+        self.goto_page(page)
+        self.setFocus()
+
     def toggle_pin_bars(self):
         self.s.pin_reader_bars = not self.s.pin_reader_bars
         if self.s.pin_reader_bars:
@@ -1217,6 +1320,7 @@ class ReaderWidget(QWidget):
         self.fit_combo.setEnabled(self.s.page_mode != "webtoon")
         self.up_btn.setChecked(self.s.upscale_enabled)
         self.shuffle_btn.setChecked(self.s.random_volume)
+        self.thumbs_btn.setChecked(bool(self.s.reader_thumbs_open))
         self.pin_btn.setChecked(self.s.pin_reader_bars)
         running = self._slide_timer.isActive()
         iv = f"{self.s.slideshow_interval:g}초"

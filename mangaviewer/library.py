@@ -13,7 +13,7 @@ import random
 import time
 from datetime import datetime
 
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QSize,
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize,
                             QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut)
@@ -490,10 +490,9 @@ class CoverDelegate(QStyledItemDelegate):
             star = self._star_rect(cover)
             p.setPen(QPen(QColor(255, 255, 255, 28), 1))
             p.setBrush(self.c_overlay)
-            p.drawEllipse(star)
-            p.setPen(theme.ACCENT if c["favorite"] else self.c_star_off)
-            p.setFont(self.f_star)
-            p.drawText(star, Qt.AlignmentFlag.AlignCenter, "★" if c["favorite"] else "☆")
+            p.drawEllipse(QRectF(star))
+            icons.draw_star(p, QRectF(star), bool(c["favorite"]),
+                            theme.ACCENT if c["favorite"] else self.c_star_off, radius=7.4)
 
         if selected:
             p.setBrush(Qt.BrushStyle.NoBrush)

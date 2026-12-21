@@ -1,4 +1,4 @@
 """만화 뷰어 패키지."""
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 GITHUB_REPO = "myth0629/MediaViewer"
