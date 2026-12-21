@@ -10,7 +10,7 @@ from . import theme
 SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
     ("서재 · 영상 공통", [
         ("Ctrl + F", "제목 · 작가 · 작품 · 태그 검색"),
-        ("Ctrl + B", "왼쪽 사이드바 보이기 / 숨기기"),
+        ("Ctrl + B", "왼쪽 사이드바 펼치기 / 접기 (접으면 아이콘만 표시)"),
         ("Ctrl + R", "현재 목록에서 랜덤으로 열기 / 재생"),
         ("Ctrl + D", "즐겨찾기 켜기 / 끄기"),
         ("Ctrl + T", "선택 항목 태그 편집"),

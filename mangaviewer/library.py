@@ -18,14 +18,15 @@ from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QPoint, QR
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QListView,
+                               QMenu, QMessageBox, QPushButton, QSizePolicy,
                                QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
                                QTableView, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import icons, theme
 from .cache import ByteLRU
 from .db import Database
+from .sidebar import GROUP_ICONS, SidePanel
 from .sources import natural_key
 from .thumbs import ThumbnailLoader
 from .widgets import install_column_menu
@@ -39,7 +40,9 @@ HEADERS = ["★", "제목", "작가", "작품", "권", "페이지", "진행률",
 SORTS = [("title", "작품·권순"), ("author", "작가순"), ("mtime", "날짜순"), ("added", "최근 추가순"),
          ("read", "최근 읽은순"), ("views", "많이 본 순"), ("progress", "진행률순"), ("random", "랜덤순")]
 DESC_DEFAULT_SORTS = {"mtime", "added", "read", "views", "progress"}
-GROUP_MODES = [("work", "작품별"), ("author", "작가별"), ("folder", "폴더별"), ("tag", "태그별")]
+# (키, 사이드바 메뉴 글자, 섹션 제목)
+GROUP_MODES = [("work", "작품별", "작품"), ("author", "작가별", "작가"),
+               ("folder", "폴더별", "폴더"), ("tag", "태그별", "태그")]
 UNKNOWN = {"work": "작품 정보 없음", "author": "작가 미상", "folder": "(최상위 폴더)", "tag": "태그 없음"}
 HEADER_SORT = {COL_FAV: "fav", COL_TITLE: "title", COL_AUTHOR: "author", COL_WORK: "title",
                COL_VOL: "title", COL_PAGES: "pages",
@@ -48,6 +51,7 @@ HEADER_SORT = {COL_FAV: "fav", COL_TITLE: "title", COL_AUTHOR: "author", COL_WOR
 
 CATEGORIES = [("all", "전체"), ("reading", "읽는 중"), ("fav", "즐겨찾기"),
               ("unread", "안 읽음"), ("done", "다 읽음")]
+CATEGORY_ICONS = {"all": "books", "reading": "book", "fav": "star", "unread": "circle_dot", "done": "circle_check"}
 
 THUMB_CACHE_BYTES = 128 * 1024 * 1024
 
@@ -565,21 +569,12 @@ class LibraryWidget(QWidget):
         self.act_sidebar = tb.addAction(icons.icon("panel_left"), "사이드바")
         self.act_sidebar.setCheckable(True)
         self.act_sidebar.setChecked(not settings.extra.get("sidebar_hidden", False))
-        self.act_sidebar.setToolTip("사이드바 보이기/숨기기 (Ctrl+B)")
+        self.act_sidebar.setToolTip("사이드바 펼치기/접기 (Ctrl+B)")
         self.act_sidebar.toggled.connect(self._set_sidebar_visible)
         sb_btn = tb.widgetForAction(self.act_sidebar)
         if sb_btn:
             sb_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         tb.addSeparator()
-        self.add_btn = QToolButton(text="폴더 추가")
-        self.add_btn.setIcon(icons.icon("folder_plus"))
-        self.add_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.add_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.add_btn.clicked.connect(self.add_folder)
-        self.roots_menu = QMenu(self)
-        self.roots_menu.aboutToShow.connect(self._fill_roots_menu)
-        self.add_btn.setMenu(self.roots_menu)
-        tb.addWidget(self.add_btn)
         act_ref = tb.addAction(icons.icon("refresh"), "새로고침", self.rescan_requested.emit)
         act_ref.setToolTip("라이브러리 새로고침")
         ref_btn = tb.widgetForAction(act_ref)
@@ -636,112 +631,32 @@ class LibraryWidget(QWidget):
             tb.addAction(a)
         self.act_grid.triggered.connect(lambda: self.set_view("grid"))
         self.act_list.triggered.connect(lambda: self.set_view("list"))
-        tb.addSeparator()
-        self.act_update = tb.addAction(icons.icon("update"), "업데이트", self.update_requested.emit)
-        self.act_update.setToolTip("GitHub에서 새 버전 확인 및 업데이트")
-        self._tb = tb
-        tb.addAction(icons.icon("settings"), "설정", self.settings_requested.emit)
 
-        # 사이드바 (상단 고정: 기본 분류·플레이리스트 / 하단 스크롤: 작품·작가·폴더·태그)
         self._playlists: dict[int, dict] = {}
         self._active_playlist_id: int | None = None
         self._cur_side_key: tuple = ("cat", "all")
         self._cached_groups: dict[str, int] = {}
 
-        def _make_list():
-            lw = QListWidget(objectName="sidebar")
-            lw.setMouseTracking(True)
-            lw.setItemDelegate(icons.SidebarDelegate(lw))
-            lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            lw.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-            return lw
-
-        self.nav_list = _make_list()
-        self.nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.nav_list.setFixedHeight(len(CATEGORIES) * 28 + 6)
-        self.nav_list.itemClicked.connect(lambda it: self._select_side_item(self.nav_list, it))
-
-        pl_head = QHBoxLayout()
-        pl_head.setContentsMargins(6, 4, 4, 0)
-        pl_head.setSpacing(4)
-        pl_head.addWidget(QLabel("플레이리스트", objectName="sideSection"))
-        pl_head.addStretch()
-        add_pl_btn = QToolButton(objectName="sideIconBtn")
-        add_pl_btn.setIcon(icons.icon("plus", "#8c94a3", "#e8a33d", 14))
-        add_pl_btn.setIconSize(QSize(14, 14))
-        add_pl_btn.setToolTip("새 플레이리스트 만들기")
-        add_pl_btn.setFixedSize(24, 24)
-        add_pl_btn.clicked.connect(lambda: self.create_playlist())
-        pl_head.addWidget(add_pl_btn)
-
-        self.pl_list = _make_list()
-        self.pl_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.pl_list.customContextMenuRequested.connect(self._sidebar_context_menu)
-        self.pl_list.itemClicked.connect(lambda it: self._select_side_item(self.pl_list, it))
-        self.pl_list.hide()
-
-        self.group_combo = QComboBox()
-        for k, label in GROUP_MODES:
-            self.group_combo.addItem(label, k)
-        self.group_combo.setCurrentIndex(max(0, self.group_combo.findData(settings.extra.get("group_mode", "work"))))
-        self.group_combo.setToolTip("분류 기준")
-        self.group_combo.currentIndexChanged.connect(self._group_mode_changed)
-
-        self.min2_btn = QToolButton(text="2+", objectName="sideChip")
-        self.min2_btn.setCheckable(True)
-        self.min2_btn.setChecked(settings.extra.get("sidebar_min2", True))
-        self.min2_btn.setToolTip("2권 이상인 시리즈·작가만 표시 (1권 단권 숨김)")
-        self.min2_btn.toggled.connect(self._group_opts_changed)
-
-        self.group_sort_btn = QToolButton(objectName="sideChip")
-        self.group_sort_btn.setCheckable(True)
-        self.group_sort_btn.setChecked(settings.extra.get("sidebar_sort_count", True))
-        self.group_sort_btn.setToolTip("권수 많은 순 / 이름순 전환")
-        self.group_sort_btn.toggled.connect(self._group_opts_changed)
-
-        grp_ctrl = QHBoxLayout()
-        grp_ctrl.setContentsMargins(6, 2, 6, 0)
-        grp_ctrl.setSpacing(4)
-        grp_ctrl.addWidget(self.group_combo, 1)
-        grp_ctrl.addWidget(self.min2_btn)
-        grp_ctrl.addWidget(self.group_sort_btn)
-
-        self.side_filter = QLineEdit(objectName="sideFilter", placeholderText="분류 필터…")
-        self.side_filter.setClearButtonEnabled(True)
-        self._side_filter_timer = QTimer(self, singleShot=True, interval=120)
-        self._side_filter_timer.timeout.connect(self._populate_group_list)
-        self.side_filter.textChanged.connect(lambda _: self._side_filter_timer.start())
-        sf_wrap = QHBoxLayout()
-        sf_wrap.setContentsMargins(6, 0, 6, 0)
-        sf_wrap.addWidget(self.side_filter)
-
-        self.group_list = _make_list()
-        self.group_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.group_list.customContextMenuRequested.connect(self._group_context_menu)
-        self.group_list.itemClicked.connect(lambda it: self._select_side_item(self.group_list, it))
-
-        self.singles_btn = QPushButton(objectName="sideFooterLink")
-        self.singles_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.singles_btn.clicked.connect(lambda: self.min2_btn.setChecked(False))
-        self.singles_btn.hide()
-
-        self.side_panel = QWidget(objectName="sidebarContainer")
-        self.side_panel.setMinimumWidth(185)
-        self.side_panel.setMaximumWidth(440)
-        sl = QVBoxLayout(self.side_panel)
-        sl.setContentsMargins(4, 8, 4, 4)
-        sl.setSpacing(6)
-        sl.addWidget(self.nav_list)
-        sl.addLayout(pl_head)
-        sl.addWidget(self.pl_list)
-        sl.addWidget(QFrame(objectName="sideDivider"))
-        sl.addLayout(grp_ctrl)
-        sl.addLayout(sf_wrap)
-        sl.addWidget(self.group_list, 1)
-        sl.addWidget(self.singles_btn)
+        # 왼쪽 사이드바 (기본 분류·플레이리스트 / 작품·작가·폴더·태그 / 하단 버튼)
+        sp = self.side_panel = SidePanel(
+            GROUP_MODES, settings.extra.get("group_mode", "work"),
+            settings.extra.get("sidebar_sort_count", True), "권수 많은 순 (끄면 이름순)",
+            min2=settings.extra.get("sidebar_min2", True))
+        sp.item_selected.connect(self._on_side_selected)
+        sp.group_mode_changed.connect(self._group_mode_changed)
+        sp.group_opts_changed.connect(self._group_opts_changed)
+        sp.filter_changed.connect(self._populate_group_list)
+        sp.add_playlist_requested.connect(lambda: self.create_playlist())
+        sp.playlist_menu_requested.connect(self._sidebar_context_menu)
+        sp.group_menu_requested.connect(self._group_context_menu)
+        sp.add_folder_requested.connect(self.add_folder)
+        sp.update_requested.connect(self.update_requested)
+        sp.settings_requested.connect(self.settings_requested)
+        sp.roots_menu.aboutToShow.connect(self._fill_roots_menu)
+        self.roots_menu = sp.roots_menu
+        self.pl_list, self.group_list = sp.pl_list, sp.group_list
         self._sidebar_timer = QTimer(self, singleShot=True, interval=300)
         self._sidebar_timer.timeout.connect(self._rebuild_sidebar)
-        self._sync_group_opt_labels()
 
         # 격자 보기
         self.grid = QListView(objectName="grid")
@@ -881,10 +796,9 @@ class LibraryWidget(QWidget):
         self.splitter.addWidget(right_wrap)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        sw = int(settings.extra.get("sidebar_width", 240))
-        self.splitter.setSizes([max(185, min(420, sw)), 1000])
+        self.splitter.setSizes([240, 1000])
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
-        self.side_panel.setVisible(self.act_sidebar.isChecked())
+        self._set_sidebar_visible(self.act_sidebar.isChecked())
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -927,34 +841,27 @@ class LibraryWidget(QWidget):
         self._sidebar_timer.start()
 
     def _set_sidebar_visible(self, vis: bool):
-        self.side_panel.setVisible(vis)
+        """펼치기/접기. 접으면 아이콘만 남은 좁은 줄이 된다."""
+        self.side_panel.set_collapsed(not vis, self.splitter, int(self.settings.extra.get("sidebar_width", 240)))
         self.settings.extra["sidebar_hidden"] = not vis
 
     def _on_splitter_moved(self, *_):
         w = self.splitter.sizes()[0]
-        if w > 0:
+        if w > 0 and not self.side_panel.is_collapsed():
             self.settings.extra["sidebar_width"] = w
 
     def _group_mode(self) -> str:
-        return self.group_combo.currentData()
+        return self.side_panel.group_mode()
 
-    def _sync_group_opt_labels(self):
-        mode = self._group_mode()
-        self.min2_btn.setVisible(mode in ("work", "author"))
-        self.group_sort_btn.setText("많은순" if self.group_sort_btn.isChecked() else "이름순")
-
-    def _group_mode_changed(self, _i):
+    def _group_mode_changed(self):
         self.settings.extra["group_mode"] = self._group_mode()
-        self.side_filter.clear()
-        self._sync_group_opt_labels()
         if self._cur_side_key[0] == "group":
             self._cur_side_key = ("cat", "all")
         self._rebuild_sidebar()
 
-    def _group_opts_changed(self, *_):
-        self.settings.extra["sidebar_min2"] = self.min2_btn.isChecked()
-        self.settings.extra["sidebar_sort_count"] = self.group_sort_btn.isChecked()
-        self._sync_group_opt_labels()
+    def _group_opts_changed(self):
+        self.settings.extra["sidebar_min2"] = self.side_panel.act_min2.isChecked()
+        self.settings.extra["sidebar_sort_count"] = self.side_panel.act_sort_count.isChecked()
         self._populate_group_list()
 
     def _rebuild_sidebar(self):
@@ -988,44 +895,18 @@ class LibraryWidget(QWidget):
         pls = self.db.playlists("comic")
         self._playlists = {p["id"]: p for p in pls}
 
-        # 1) 상단 기본 분류
-        self.nav_list.setUpdatesEnabled(False)
-        self.nav_list.clear()
-        for key, label in CATEGORIES:
-            it = QListWidgetItem(label)
-            it.setData(Qt.ItemDataRole.UserRole, ("cat", key))
-            it.setData(icons.COUNT_ROLE, counts[key])
-            self.nav_list.addItem(it)
-        self.nav_list.setUpdatesEnabled(True)
-
-        # 2) 플레이리스트
-        self.pl_list.setUpdatesEnabled(False)
-        self.pl_list.clear()
-        for p in pls:
-            cnt = sum(1 for iid in p["item_ids"] if iid in valid_ids)
-            it = QListWidgetItem(p["name"])
-            it.setData(Qt.ItemDataRole.UserRole, ("playlist", p["id"]))
-            it.setData(icons.COUNT_ROLE, cnt)
-            self.pl_list.addItem(it)
-        self.pl_list.setUpdatesEnabled(True)
-        if pls:
-            self.pl_list.setMaximumHeight(min(150, len(pls) * 28 + 6))
-            self.pl_list.setMinimumHeight(min(150, len(pls) * 28 + 6))
-            self.pl_list.show()
-        else:
-            self.pl_list.hide()
-
-        # 3) 하단 그룹 목록
-        self._sync_group_opt_labels()
+        self.side_panel.set_nav([(k, label, counts[k], CATEGORY_ICONS[k]) for k, label in CATEGORIES])
+        self.side_panel.set_playlists([(p["id"], p["name"], sum(1 for iid in p["item_ids"] if iid in valid_ids))
+                                       for p in pls])
         self._populate_group_list()
         self._restore_side_selection()
 
     def _populate_group_list(self):
         mode = self._group_mode()
         groups = self._cached_groups
-        flt = self.side_filter.text().strip().casefold()
-        min2 = mode in ("work", "author") and self.min2_btn.isChecked() and not flt
-        by_count = self.group_sort_btn.isChecked()
+        flt = self.side_panel.filter_text()
+        min2 = mode in ("work", "author") and self.side_panel.act_min2.isChecked() and not flt
+        by_count = self.side_panel.act_sort_count.isChecked()
 
         hidden_singles = 0
         names = []
@@ -1047,59 +928,28 @@ class LibraryWidget(QWidget):
         if "" in groups and (not flt or flt in UNKNOWN[mode].casefold()):
             names.insert(0, "")
 
-        self.group_list.setUpdatesEnabled(False)
-        self.group_list.clear()
+        items, current = [], None
         for name in names:
-            it = QListWidgetItem(name or UNKNOWN[mode])
-            it.setData(Qt.ItemDataRole.UserRole, ("group", name))
-            it.setData(icons.COUNT_ROLE, groups[name])
+            it = self.side_panel.make_item(name or UNKNOWN[mode], ("group", name), groups[name], GROUP_ICONS[mode])
             if not name:
                 it.setForeground(theme.SUBTEXT)
                 if mode != "tag":
                     it.setToolTip("선택한 뒤 Ctrl+A → Ctrl+E 로 한꺼번에 정리할 수 있습니다")
-            self.group_list.addItem(it)
             if self._cur_side_key == ("group", name):
-                self.group_list.setCurrentItem(it)
-        self.group_list.setUpdatesEnabled(True)
-
-        if hidden_singles:
-            self.singles_btn.setText(f"단권 {hidden_singles:,}개 숨김  ·  모두 보기")
-            self.singles_btn.show()
-        else:
-            self.singles_btn.hide()
+                current = it
+            items.append(it)
+        self.side_panel.set_groups(items, hidden_singles)
+        if current is not None:
+            self.group_list.setCurrentItem(current)
 
     def _restore_side_selection(self):
-        target = self._cur_side_key
-        found = False
-        for lw in (self.nav_list, self.pl_list, self.group_list):
-            lw.blockSignals(True)
-            lw.clearSelection()
-            lw.setCurrentRow(-1)
-            for i in range(lw.count()):
-                it = lw.item(i)
-                if it.data(Qt.ItemDataRole.UserRole) == target:
-                    lw.setCurrentItem(it)
-                    found = True
-                    break
-            lw.blockSignals(False)
-        if not found:
+        if not self.side_panel.select_key(self._cur_side_key):
             self._cur_side_key = ("cat", "all")
-            if self.nav_list.count():
-                self.nav_list.setCurrentRow(0)
         self._apply_sidebar_key(*self._cur_side_key)
 
-    def _select_side_item(self, src_list: QListWidget, item: QListWidgetItem):
-        if not item:
-            return
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if not data:
-            return
-        for lw in (self.nav_list, self.pl_list, self.group_list):
-            if lw is not src_list:
-                lw.clearSelection()
-                lw.setCurrentRow(-1)
-        self._cur_side_key = data
-        self._apply_sidebar_key(*data)
+    def _on_side_selected(self, key: tuple):
+        self._cur_side_key = key
+        self._apply_sidebar_key(*key)
 
     def _apply_sidebar_key(self, kind: str, key):
         if kind == "playlist":
@@ -1563,9 +1413,9 @@ class LibraryWidget(QWidget):
         m.exec(view.viewport().mapToGlobal(pos))
 
     def _jump_group(self, mode, value):
-        self.group_combo.setCurrentIndex(self.group_combo.findData(mode))
-        if self.min2_btn.isChecked() and self._cached_groups.get(value, 0) < 2:
-            self.min2_btn.setChecked(False)
+        self.side_panel.set_group_mode(mode)
+        if self.side_panel.act_min2.isChecked() and self._cached_groups.get(value, 0) < 2:
+            self.side_panel.act_min2.setChecked(False)
         self._cur_side_key = ("group", value)
         self._restore_side_selection()
 
@@ -1635,14 +1485,7 @@ class LibraryWidget(QWidget):
             self.roots_changed.emit()
 
     def set_update_available(self, tag: str):
-        self.act_update.setText(f"{tag} 업데이트")
-        self.act_update.setIcon(icons.icon("update", "#e8a33d"))
-        self.act_update.setToolTip(f"새 버전 {tag} 을 사용할 수 있습니다")
-        btn = self._tb.widgetForAction(self.act_update)
-        if btn:
-            btn.setProperty("updateBadge", True)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self.side_panel.set_update_available(tag)
 
     def shutdown(self):
         self.model.loader.shutdown()

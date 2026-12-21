@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 
 COUNT_ROLE = Qt.ItemDataRole.UserRole + 2
 HEADER_ROLE = Qt.ItemDataRole.UserRole + 3
+ICON_ROLE = Qt.ItemDataRole.UserRole + 4   # 사이드바 줄 앞에 그릴 아이콘 이름
 
 _ICON_CACHE: dict[tuple, QIcon] = {}
 _APP_ICON: QIcon | None = None
@@ -123,7 +124,7 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(tri)
 
-    elif name == "folder_plus":
+    elif name in ("folder", "folder_plus"):
         path = QPainterPath()
         path.moveTo(3.2, 7.2)
         path.lineTo(3.2, 18.2)
@@ -137,8 +138,9 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         path.lineTo(4.5, 5.5)
         path.quadTo(3.2, 5.5, 3.2, 7.2)
         p.drawPath(path)
-        p.drawLine(QPointF(12, 11.2), QPointF(12, 16.2))
-        p.drawLine(QPointF(9.5, 13.7), QPointF(14.5, 13.7))
+        if name == "folder_plus":
+            p.drawLine(QPointF(12, 11.2), QPointF(12, 16.2))
+            p.drawLine(QPointF(9.5, 13.7), QPointF(14.5, 13.7))
 
     elif name == "refresh":
         p.drawArc(QRectF(4.5, 4.5, 15.0, 15.0), 35 * 16, 290 * 16)
@@ -423,6 +425,41 @@ def _draw_glyph(p: QPainter, name: str, color: QColor):
         path.lineTo(18.0, 12.5)
         p.drawPath(path)
 
+    elif name == "books":
+        # 책장에 꽂힌 책 세 권 (마지막 권은 기울어짐)
+        p.drawRoundedRect(QRectF(3.8, 4.5, 4.8, 15.0), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(8.6, 4.5, 4.8, 15.0), 1.2, 1.2)
+        p.save()
+        p.translate(17.2, 12.2)
+        p.rotate(-14)
+        p.drawRoundedRect(QRectF(-2.2, -7.3, 4.4, 14.6), 1.2, 1.2)
+        p.restore()
+
+    elif name == "user":
+        p.drawEllipse(QPointF(12, 8.4), 3.7, 3.7)
+        path = QPainterPath()
+        path.moveTo(4.8, 19.5)
+        path.cubicTo(5.4, 15.8, 8.2, 14.6, 12, 14.6)
+        path.cubicTo(15.8, 14.6, 18.6, 15.8, 19.2, 19.5)
+        p.drawPath(path)
+
+    elif name == "circle_dot":
+        p.drawEllipse(QPointF(12, 12), 8.0, 8.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(12, 12), 2.5, 2.5)
+
+    elif name == "circle_check":
+        p.drawEllipse(QPointF(12, 12), 8.0, 8.0)
+        p.drawPolyline([QPointF(8.4, 12.3), QPointF(11.0, 14.8), QPointF(15.7, 9.6)])
+
+    elif name == "tune":
+        # 가로 슬라이더 두 줄 (분류 기준·정렬)
+        for y, x in ((8.0, 15.2), (16.0, 8.8)):
+            p.drawLine(QPointF(4.0, y), QPointF(x - 2.3, y))
+            p.drawLine(QPointF(x + 2.3, y), QPointF(20.0, y))
+            p.drawEllipse(QPointF(x, y), 2.3, 2.3)
+
 
 def _render_pm(name: str, color: str, size: int) -> QPixmap:
     dpr = 2
@@ -456,10 +493,17 @@ def icon(name: str, color: str = "#c8ced8", active_color: str | None = "#e8a33d"
     return ic
 
 
-# ── 사이드바 델리게이트 (좌측 이름 + 우측 카운트 정렬) ───────
+# ── 사이드바 델리게이트 (아이콘 + 이름 + 우측 카운트 정렬) ───────
+SIDE_ICON_X = 11      # 알약 배경 왼쪽 끝에서 아이콘까지
+SIDE_ICON_SIZE = 16
+SIDE_TEXT_X = 36      # 아이콘이 있을 때 글자 시작 위치
+
+
 class SidebarDelegate(QStyledItemDelegate):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, row_h: int = 28):
         super().__init__(parent)
+        self.row_h = row_h
+        self.compact = False   # True 면 아이콘만 가운데에 (접힌 사이드바)
         self._c_sel_bg = QColor("#242934")
         self._c_hover_bg = QColor("#1f242d")
         self._c_accent = QColor("#e8a33d")
@@ -474,7 +518,7 @@ class SidebarDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         if index.data(HEADER_ROLE):
             return QSize(0, 28)
-        return QSize(0, 28)
+        return QSize(0, self.row_h)
 
     def paint(self, p: QPainter, option, index):
         p.save()
@@ -510,11 +554,21 @@ class SidebarDelegate(QStyledItemDelegate):
             p.setBrush(self._c_hover_bg)
             p.drawRoundedRect(pill, 6, 6)
 
+        icon_name = index.data(ICON_ROLE)
+        if icon_name:
+            ix = pill.center().x() - SIDE_ICON_SIZE // 2 + 1 if self.compact else pill.left() + SIDE_ICON_X
+            iy = pill.top() + (pill.height() - SIDE_ICON_SIZE) // 2
+            c = "#e8a33d" if selected else ("#c8ced8" if hover else "#8c94a3")
+            icon(icon_name, c, None, SIDE_ICON_SIZE).paint(p, QRect(ix, iy, SIDE_ICON_SIZE, SIDE_ICON_SIZE))
+        if self.compact:
+            p.restore()
+            return
+
         label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         count = index.data(COUNT_ROLE)
         count_w = 0
         if count is not None:
-            cnt_text = str(count)
+            cnt_text = f"{count:,}"
             fc = QFont(option.font)
             fc.setPixelSize(11)
             if selected:
@@ -557,7 +611,8 @@ class SidebarDelegate(QStyledItemDelegate):
         else:
             p.setPen(self._c_text)
         p.setFont(ft)
-        text_rect = QRect(pill.left() + 11, pill.top(), pill.width() - 16 - count_w, pill.height())
+        tx = SIDE_TEXT_X if icon_name else 11
+        text_rect = QRect(pill.left() + tx, pill.top(), pill.width() - tx - 5 - count_w, pill.height())
         elided = QFontMetrics(ft).elidedText(label, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
         p.restore()
