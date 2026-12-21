@@ -8,7 +8,7 @@ from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, Q
                             QSize, QSizeF, Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
-                               QInputDialog, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider,
+                               QInputDialog, QLabel, QMenu, QScrollArea, QSlider,
                                QStyle, QStyleOptionSlider, QToolButton, QToolTip, QVBoxLayout,
                                QWidget)
 
@@ -16,7 +16,9 @@ from . import icons, theme
 from .cache import ByteLRU
 from .db import Database
 from .pageworker import PageWorker
+from .library import display_name
 from .reader_thumbs import PageThumbSidebar
+from .widgets import ElidedLabel, bar_separator, segmented
 
 DEFAULT_SIZE = (1000, 1414)
 READER_BG = QColor("#0b0c0f")
@@ -237,19 +239,21 @@ class ReaderWidget(QWidget):
         tl.setSpacing(6)
         back = self._btn("서재", self.close_reader, "서재로 돌아가기 (Esc)", icon_name="arrow_left")
         tl.addWidget(back)
-        self.title = QLabel()
+        self.title = ElidedLabel()
         f = self.title.font(); f.setPixelSize(13.5); f.setWeight(QFont.Weight.DemiBold); self.title.setFont(f)
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         tl.addWidget(self.title, 1)
 
+        # 보기 방식: 셋 중 하나를 고르는 세그먼트 컨트롤
         self.mode_group = QButtonGroup(self)
+        mode_btns = []
         for key, label, tip in (("single", "단면", "한 쪽씩 (1)"), ("double", "양면", "두 쪽 펼침 (2)"),
                                 ("webtoon", "웹툰", "세로 스크롤 (3)")):
             b = self._btn(label, None, tip, checkable=True)
             b.setProperty("mode", key)
             self.mode_group.addButton(b)
-            tl.addWidget(b)
+            mode_btns.append(b)
         self.mode_group.buttonClicked.connect(lambda b: self.set_mode(b.property("mode")))
+        tl.addWidget(segmented(mode_btns))
 
         self.dir_btn = self._btn("", self.toggle_direction, "넘김 방향 전환 (D)")
         tl.addWidget(self.dir_btn)
@@ -260,9 +264,14 @@ class ReaderWidget(QWidget):
         self.fit_combo.setToolTip("맞춤 방식 (F 키로 순환)")
         self.fit_combo.currentIndexChanged.connect(lambda i: self.set_fit(self.fit_combo.itemData(i)))
         tl.addWidget(self.fit_combo)
+        tl.addWidget(bar_separator())
+
         self.up_btn = self._btn("AI 업스케일", self.toggle_upscale, "업스케일 켜기/끄기 (U)",
                                 checkable=True, icon_name="sparkle")
         tl.addWidget(self.up_btn)
+        tl.addWidget(bar_separator())
+
+        # 읽는 동안 자주 쓰는 동작
         self.slide_btn = self._btn("", self.toggle_slideshow, "자동 넘김 켜기/끄기 (P)  ·  간격 조절: , .",
                                    icon_name="play")
         self.slide_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -270,9 +279,6 @@ class ReaderWidget(QWidget):
         self.slide_menu.aboutToShow.connect(self._fill_slide_menu)
         self.slide_btn.setMenu(self.slide_menu)
         tl.addWidget(self.slide_btn)
-        self.shuffle_btn = self._btn("", self.toggle_random_volume, "랜덤 권 넘기기 (R)",
-                                     checkable=True, icon_name="shuffle")
-        tl.addWidget(self.shuffle_btn)
         self.bm_btn = self._btn("", self.toggle_bookmark, "현재 쪽 북마크 (B)  ·  목록 (Shift+B)",
                                 icon_name="bookmark")
         self.bm_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -285,10 +291,21 @@ class ReaderWidget(QWidget):
         self.thumbs_btn = self._btn("", self.toggle_thumbs, "모든 페이지 미리보기 사이드바 (T)",
                                     checkable=True, icon_name="grid")
         tl.addWidget(self.thumbs_btn)
-        self.pin_btn = self._btn("", self.toggle_pin_bars,
-                                 "상·하단 바 고정 (켜면 전체 화면·가운데 클릭 시 숨기지 않음)",
-                                 checkable=True, icon_name="pin")
-        tl.addWidget(self.pin_btn)
+        tl.addWidget(bar_separator())
+
+        # 가끔 쓰는 켜기/끄기 옵션은 ⋯ 메뉴로
+        self.act_shuffle = QAction("랜덤 권 넘기기  (R)", self, checkable=True)
+        self.act_shuffle.triggered.connect(lambda _=False: self.toggle_random_volume())
+        self.act_pin = QAction("상·하단 바 고정  (전체 화면·가운데 클릭에도 숨기지 않음)", self, checkable=True)
+        self.act_pin.triggered.connect(lambda _=False: self.toggle_pin_bars())
+        more_menu = QMenu(self)
+        more_menu.addAction(self.act_shuffle)
+        more_menu.addAction(self.act_pin)
+        self.more_btn = self._btn("", None, "추가 옵션", icon_name="more")
+        self.more_btn.setObjectName("moreBtn")
+        self.more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more_btn.setMenu(more_menu)
+        tl.addWidget(self.more_btn)
         tl.addWidget(self._btn("", self.fullscreen_requested.emit,
                                "전체 화면 (Enter / 가운데 더블클릭)", icon_name="fullscreen"))
 
@@ -422,7 +439,7 @@ class ReaderWidget(QWidget):
         self.zoom = max(0.2, min(5.0, float(zoom)))
         self._pending_volume = None
         self.token = self.worker.open(comic["path"], start)
-        self.title.setText(comic["title"] + (f"   ·   {comic['series']}" if comic["series"] else ""))
+        self._update_title()
         self._rebuild_spreads()
         self.cur_spread = self.spread_of[self.page] if self.spread_of else 0
         self.thumb_panel.set_comic(comic["path"], n, self.page, self._bookmarks)
@@ -1323,9 +1340,15 @@ class ReaderWidget(QWidget):
         self.fit_combo.blockSignals(False)
         self.fit_combo.setEnabled(self.s.page_mode != "webtoon")
         self.up_btn.setChecked(self.s.upscale_enabled)
-        self.shuffle_btn.setChecked(self.s.random_volume)
+        self.act_shuffle.setChecked(self.s.random_volume)
         self.thumbs_btn.setChecked(bool(self.s.reader_thumbs_open))
-        self.pin_btn.setChecked(self.s.pin_reader_bars)
+        self.act_pin.setChecked(self.s.pin_reader_bars)
+        on = [label for label, flag in (("랜덤 권 넘기기", self.s.random_volume),
+                                        ("상·하단 바 고정", self.s.pin_reader_bars)) if flag]
+        self.more_btn.setProperty("active", bool(on))
+        self.more_btn.setToolTip("추가 옵션" + (f"  ·  켜짐: {', '.join(on)}" if on else ""))
+        self.more_btn.style().unpolish(self.more_btn)
+        self.more_btn.style().polish(self.more_btn)
         running = self._slide_timer.isActive()
         iv = f"{self.s.slideshow_interval:g}초"
         self.slide_btn.setText(f"자동 {iv}" if running else "자동 넘김")
@@ -1349,6 +1372,16 @@ class ReaderWidget(QWidget):
         self.slider.blockSignals(False)
         if n:
             self._set_page(self.page)
+
+    def _update_title(self):
+        c = self.comic
+        if not c:
+            self.title.setText("")
+            return
+        name = display_name(c)
+        shown = name + (f"  ·  {c['author']}" if c.get("author") else "")
+        tip = c["title"] + (f"\n{c['path']}" if c.get("path") else "")
+        self.title.setText(shown, tooltip=tip)
 
     def show_toast(self, text: str, ms: int = 2000):
         self.toast.setText(text)

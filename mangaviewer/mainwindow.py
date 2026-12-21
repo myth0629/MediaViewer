@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
                                QMessageBox, QStackedWidget, QTabBar, QToolButton, QVBoxLayout,
                                QWidget)
 
@@ -129,6 +129,18 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.stack, 1)
         self.setCentralWidget(root)
 
+        # 알림: 늘 비어 있는 하단 상태 표시줄 대신, 메시지가 있을 때만 화면 아래쪽에 잠깐 뜨는 토스트.
+        # 기존 statusBar().showMessage() 호출은 그대로 두고, 숨긴 상태 표시줄의 messageChanged 로 받아 보여 준다.
+        self._toast = QLabel(root, objectName="toast")
+        self._toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._toast.hide()
+        self._toast_timer = QTimer(self, singleShot=True)
+        self._toast_timer.timeout.connect(self._toast.hide)
+        self.statusBar().hide()
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().messageChanged.connect(self._on_status_message)
+        self._upscaler_status_seen = False
+
         init_tab = self.settings.last_tab if self.settings.last_tab in (0, 1) else 0
         self.tab_bar.setCurrentIndex(init_tab)
         self.stack.setCurrentWidget(self.library if init_tab == 0 else self.videos)
@@ -155,6 +167,7 @@ class MainWindow(QMainWindow):
         self.library.update_requested.connect(self.open_updater)
         self.videos.status_message.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.videos.settings_requested.connect(self.open_settings)
+        self.videos.mpv_install_requested.connect(self._install_mpv)
         self.videos.update_requested.connect(self.open_updater)
         self.videos.open_video_requested.connect(lambda v, pl: self.open_video(v, playlist=pl, activate=True))
         self.videos.open_video_background_requested.connect(lambda v, pl: self.open_video(v, playlist=pl, activate=False))
@@ -192,7 +205,50 @@ class MainWindow(QMainWindow):
         self.reader.on_upscaler_status(msg)
         if self._settings_dlg is not None:
             self._settings_dlg.refresh_vsr_state(msg, qualities)
-        self.statusBar().showMessage(msg, 8000)
+        # 앱을 켤 때마다 뜨는 첫 상태는 알리지 않는다 (설정 → 업스케일 → 현재 상태에서 볼 수 있음)
+        if self._upscaler_status_seen:
+            self.statusBar().showMessage(msg, 6000)
+        self._upscaler_status_seen = True
+
+    # ── 토스트 알림 ─────────────────────────────────────
+    def _on_status_message(self, msg: str):
+        if not msg:
+            self._toast.hide()
+            return
+        self._toast.setWordWrap(False)
+        self._toast.setMinimumWidth(0)
+        self._toast.setMaximumWidth(16777215)
+        self._toast.setText(msg)
+        self._toast.adjustSize()
+        self._place_toast()
+        self._toast.raise_()
+        self._toast.show()
+        # 시간 제한 없는 메시지(스캔 진행 등)도 화면에 오래 남지 않도록 상한을 둔다
+        self._toast_timer.start(10000)
+
+    def _place_toast(self):
+        parent = self._toast.parentWidget()
+        if parent is None:
+            return
+        margin = 22
+        cur = self.stack.currentWidget()
+        bottom_bar = getattr(cur, "bottom", None)
+        if cur in (self.reader, self.video_player) and bottom_bar is not None and bottom_bar.isVisible():
+            # 리더·플레이어 자체 토스트와 겹치지 않도록 그보다 위에 띄운다
+            margin += bottom_bar.height() + 56
+        max_w = max(200, parent.width() - 80)
+        if self._toast.width() > max_w:
+            self._toast.setFixedWidth(max_w)  # 다음 메시지에서 위 _on_status_message 가 되돌림
+            self._toast.setWordWrap(True)
+            self._toast.adjustSize()
+        x = (parent.width() - self._toast.width()) // 2
+        y = parent.height() - self._toast.height() - margin
+        self._toast.move(max(0, x), max(0, y))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self._toast.isVisible():
+            self._place_toast()
 
     def rescan(self):
         roots = self.db.roots()
@@ -656,20 +712,19 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self.showNormal()
             self.tab_strip.show()
-            self.statusBar().show()
             self.reader.set_fullscreen(False)
             self.video_player.set_fullscreen(False)
         else:
             self.showFullScreen()
             self.tab_strip.hide()
-            self.statusBar().hide()
             self.reader.set_fullscreen(True)
             self.video_player.set_fullscreen(True)
         if cur in (self.reader, self.video_player):
             cur.setFocus()
 
-    def open_settings(self):
-        dlg = SettingsDialog(self.settings, self.upscale_status, self.vsr_qualities, self)
+    def open_settings(self, page: str | None = None):
+        dlg = SettingsDialog(self.settings, self.upscale_status, self.vsr_qualities, self,
+                             page=page if isinstance(page, str) else None)
         dlg.update_requested.connect(self.open_updater)
         dlg.help_requested.connect(self.open_help)
         dlg.vsr_install_requested.connect(self._install_vsr)

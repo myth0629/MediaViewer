@@ -7,7 +7,7 @@ import time
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QColor, QFont
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu,
                                QSlider, QStyle, QStyleOptionSlider, QToolButton, QToolTip,
                                QVBoxLayout, QWidget)
 
@@ -15,6 +15,7 @@ from . import icons, theme
 from .db import Database
 from .mpv_runtime import MpvEngine, is_mpv_installed, make_child_windows_mouse_transparent
 from .videotools import play as play_external
+from .widgets import ElidedLabel
 
 _KEEP_PLAYLIST = object()
 
@@ -182,9 +183,8 @@ class VideoPlayerWidget(QWidget):
         tl.setSpacing(6)
         tl.addWidget(self._btn("영상", self.close_player, "영상 목록으로 돌아가기 (Esc)", icon_name="arrow_left"))
 
-        self.title = QLabel()
+        self.title = ElidedLabel()
         tf = self.title.font(); tf.setPixelSize(13.5); tf.setWeight(QFont.Weight.DemiBold); self.title.setFont(tf)
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         tl.addWidget(self.title, 1)
 
         self.vsr_btn = self._btn("RTX VSR", self.toggle_vsr, "NVIDIA RTX VSR 켜기/끄기 (U)  ·  화살표로 배율 선택",

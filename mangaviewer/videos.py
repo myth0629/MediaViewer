@@ -24,6 +24,7 @@ from .sources import natural_key
 from .thumbs import ThumbnailLoader
 from .videotools import (STRIP_COUNT, STRIP_H, STRIP_POSITIONS, STRIP_W, PreviewStripLoader,
                          VideoScanner, make_video_thumb, play, resolve_player, video_thumb_path)
+from .widgets import install_column_menu
 
 ROLE = Qt.ItemDataRole.UserRole + 1
 (C_FAV, C_TITLE, C_FOLDER, C_DUR, C_RES, C_SIZE, C_VIEWS, C_PLAYED, C_MTIME, C_ADDED, C_TAGS) = range(11)
@@ -482,6 +483,7 @@ class VideoDelegate(QStyledItemDelegate):
 class VideoLibraryWidget(QWidget):
     status_message = Signal(str)
     settings_requested = Signal()
+    mpv_install_requested = Signal()
     update_requested = Signal()
     open_video_requested = Signal(dict, object)            # video, playlist
     open_video_background_requested = Signal(dict, object) # video, playlist
@@ -711,6 +713,8 @@ class VideoLibraryWidget(QWidget):
                        (C_VIEWS, 60), (C_PLAYED, 100), (C_MTIME, 100), (C_ADDED, 100), (C_TAGS, 140)):
             self.table.setColumnWidth(col, w)
         hh.sectionClicked.connect(self._header_clicked)
+        install_column_menu(self.table, settings, "video_list_hidden_cols",
+                            default_hidden={C_VIEWS, C_MTIME, C_TAGS}, locked={C_TITLE})
         self.table.clicked.connect(lambda i: i.column() == C_FAV and self.toggle_favorite(i.data(ROLE)))
 
         for view in (self.grid, self.table):
@@ -728,19 +732,24 @@ class VideoLibraryWidget(QWidget):
         emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_empty = QLabel("등록된 영상이 없습니다", objectName="emptyTitle")
         title_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        msg = QLabel("영상 폴더를 추가하거나 창에 끌어다 놓으세요.\n재생은 팟플레이어(설정에서 다른 프로그램 지정 가능)로 열립니다.",
-                     objectName="empty")
-        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 두 번째 줄(재생 방식 안내)은 실제 설정에 맞춰 update_player_label() 이 채운다
+        self.empty_msg = QLabel(objectName="empty")
+        self.empty_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         btn = QPushButton("영상 폴더 추가")
         btn.setProperty("primary", True)
         btn.setFixedWidth(180)
         btn.clicked.connect(self.add_folder)
+        self.empty_setup_btn = QPushButton("내장 플레이어 설치 (약 35MB)")
+        self.empty_setup_btn.setFixedWidth(220)
+        self.empty_setup_btn.clicked.connect(self.mpv_install_requested.emit)
+        self.empty_setup_btn.hide()
         el.addWidget(emblem)
         el.addSpacing(4)
         el.addWidget(title_empty)
-        el.addWidget(msg)
+        el.addWidget(self.empty_msg)
         el.addSpacing(8)
         el.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(self.empty_setup_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         el.addStretch()
 
         self.stack = QStackedWidget()
@@ -1261,19 +1270,31 @@ class VideoLibraryWidget(QWidget):
         self.play_items(sel if v in sel and len(sel) > 1 else [v])
 
     def update_player_label(self):
+        """툴바의 '재생: …' 표시와 빈 화면 안내 문구를 실제 재생 방식에 맞춘다."""
+        first = "영상 폴더를 추가하거나 창에 끌어다 놓으세요."
+        need_install = False
         if self.s.video_use_builtin:
             from .mpv_runtime import is_mpv_installed
             if is_mpv_installed():
                 tag = f"내장 · RTX VSR ×{self.s.video_vsr_scale:g}" if self.s.video_vsr_enabled else "내장 (libmpv)"
                 self.player_label.setText(f"재생: {tag}")
                 self.player_label.setToolTip("앱 내장 libmpv 플레이어로 탭에서 바로 재생합니다 (설정에서 변경 가능)")
+                how = "영상은 앱 안의 탭에서 내장 플레이어로 재생됩니다."
             else:
+                need_install = True
                 self.player_label.setText("재생: 내장 (설치 필요)")
                 self.player_label.setToolTip("영상을 열거나 설정 → 영상에서 libmpv 를 1회 설치하세요")
-            return
-        player = resolve_player(self.s.video_player)
-        self.player_label.setText(f"재생: {os.path.basename(player) if player else '기본 프로그램'}")
-        self.player_label.setToolTip(player or "윈도우에 연결된 기본 동영상 프로그램으로 엽니다")
+                how = ("내장 플레이어(libmpv · RTX VSR 지원)를 한 번 설치하면 앱 안에서 바로 재생됩니다.\n"
+                       "설치하지 않으면 영상을 열 때 외부 플레이어로 열지 고를 수 있습니다.")
+        else:
+            player = resolve_player(self.s.video_player)
+            name = os.path.basename(player) if player else "기본 프로그램"
+            self.player_label.setText(f"재생: {name}")
+            self.player_label.setToolTip(player or "윈도우에 연결된 기본 동영상 프로그램으로 엽니다")
+            how = (f"영상은 {name}(으)로 열립니다. 설정 → 영상에서 바꿀 수 있습니다." if player
+                   else "영상은 윈도우 기본 동영상 프로그램으로 열립니다. 설정 → 영상에서 바꿀 수 있습니다.")
+        self.empty_msg.setText(f"{first}\n{how}")
+        self.empty_setup_btn.setVisible(need_install)
 
     def play_items(self, items: list[dict], force_external: bool = False):
         items = [v for v in items if v]
