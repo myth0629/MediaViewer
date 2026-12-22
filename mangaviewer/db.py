@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS comics (
 );
 CREATE INDEX IF NOT EXISTS idx_comics_series ON comics(series);
 
+CREATE TABLE IF NOT EXISTS favorite_authors (
+    name TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS video_roots (
     path TEXT PRIMARY KEY
 );
@@ -232,6 +236,17 @@ class Database:
 
     def set_favorite(self, comic_id: int, fav: bool):
         self.conn.execute("UPDATE comics SET favorite=? WHERE id=?", (int(fav), comic_id))
+        self.conn.commit()
+
+    def favorite_authors(self) -> frozenset:
+        """즐겨찾는 작가 이름. 폴더를 뺐다 다시 넣어도 남도록 만화가 없어져도 지우지 않는다."""
+        return frozenset(r[0] for r in self.conn.execute("SELECT name FROM favorite_authors"))
+
+    def set_author_favorite(self, name: str, fav: bool):
+        if fav:
+            self.conn.execute("INSERT OR IGNORE INTO favorite_authors(name) VALUES (?)", (name,))
+        else:
+            self.conn.execute("DELETE FROM favorite_authors WHERE name=?", (name,))
         self.conn.commit()
 
     def set_progress(self, comic_id: int, page: int):

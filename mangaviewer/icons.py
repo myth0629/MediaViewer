@@ -558,7 +558,7 @@ class SidebarDelegate(QStyledItemDelegate):
         if icon_name:
             ix = pill.center().x() - SIDE_ICON_SIZE // 2 + 1 if self.compact else pill.left() + SIDE_ICON_X
             iy = pill.top() + (pill.height() - SIDE_ICON_SIZE) // 2
-            c = "#e8a33d" if selected else ("#c8ced8" if hover else "#8c94a3")
+            c = "#e8a33d" if selected or icon_name == "star_filled" else ("#c8ced8" if hover else "#8c94a3")
             icon(icon_name, c, None, SIDE_ICON_SIZE).paint(p, QRect(ix, iy, SIDE_ICON_SIZE, SIDE_ICON_SIZE))
         if self.compact:
             p.restore()

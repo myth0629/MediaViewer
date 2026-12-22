@@ -49,9 +49,9 @@ HEADER_SORT = {COL_FAV: "fav", COL_TITLE: "title", COL_AUTHOR: "author", COL_WOR
                COL_PROGRESS: "progress", COL_VIEWS: "views", COL_READ: "read", COL_MTIME: "mtime",
                COL_ADDED: "added", COL_TAGS: "tags", COL_KIND: "kind"}
 
-CATEGORIES = [("all", "전체"), ("reading", "읽는 중"), ("fav", "즐겨찾기"),
+CATEGORIES = [("all", "전체"), ("reading", "읽는 중"), ("fav", "즐겨찾기"), ("fav_author", "즐겨찾는 작가"),
               ("unread", "안 읽음"), ("done", "다 읽음")]
-CATEGORY_ICONS = {"all": "books", "reading": "book", "fav": "star", "unread": "circle_dot", "done": "circle_check"}
+CATEGORY_ICONS = {"all": "books", "reading": "book", "fav": "star", "fav_author": "user", "unread": "circle_dot", "done": "circle_check"}
 
 THUMB_CACHE_BYTES = 128 * 1024 * 1024
 
@@ -342,11 +342,14 @@ class ComicFilter(QSortFilterProxyModel):
         self.category = "all"
         self.group: tuple[str, str] | None = None    # (분류 방식, 값)
         self.playlist_ids: set[int] | None = None
+        self.fav_authors: frozenset = frozenset()
         self.text = ""
         self.terms: list[str] = []    # 띄어 쓴 단어들 (모두 들어 있어야 함)
 
-    def set_filter(self, category=None, group=..., playlist_ids=..., text=None):
+    def set_filter(self, category=None, group=..., playlist_ids=..., text=None, fav_authors=None):
         changed = False
+        if fav_authors is not None and fav_authors != self.fav_authors:
+            self.fav_authors, changed = fav_authors, True
         if category is not None and category != self.category:
             self.category, changed = category, True
         if group is not ... and group != self.group:
@@ -369,6 +372,9 @@ class ComicFilter(QSortFilterProxyModel):
         if cat != "all":
             if cat == "fav":
                 if not c["favorite"]:
+                    return False
+            elif cat == "fav_author":
+                if c["author"] not in self.fav_authors:
                     return False
             elif cat == "reading":
                 if not c["last_read"] or is_done(c):
@@ -640,6 +646,8 @@ class LibraryWidget(QWidget):
         self._active_playlist_id: int | None = None
         self._cur_side_key: tuple = ("cat", "all")
         self._cached_groups: dict[str, int] = {}
+        self._fav_authors = self.db.favorite_authors()
+        self.proxy.set_filter(fav_authors=self._fav_authors)
 
         # 왼쪽 사이드바 (기본 분류·플레이리스트 / 작품·작가·폴더·태그 / 하단 버튼)
         sp = self.side_panel = SidePanel(
@@ -876,7 +884,7 @@ class LibraryWidget(QWidget):
     def _rebuild_sidebar(self):
         self._sidebar_timer.stop()
         mode = self._group_mode()
-        counts = dict.fromkeys(("all", "reading", "fav", "unread", "done"), 0)
+        counts = dict.fromkeys((k for k, _label in CATEGORIES), 0)
         groups: dict[str, int] = {}
         valid_ids = set()
         for c in self.model.rows:
@@ -884,6 +892,8 @@ class LibraryWidget(QWidget):
             counts["all"] += 1
             if c["favorite"]:
                 counts["fav"] += 1
+            if c["author"] in self._fav_authors:
+                counts["fav_author"] += 1
             if not c["last_read"]:
                 counts["unread"] += 1
             elif is_done(c):
@@ -916,6 +926,7 @@ class LibraryWidget(QWidget):
         flt = self.side_panel.filter_text()
         min2 = mode in ("work", "author") and self.side_panel.act_min2.isChecked() and not flt
         by_count = self.side_panel.act_sort_count.isChecked()
+        favs = self._fav_authors if mode == "author" else frozenset()   # 맨 위에 모으고 단권이어도 숨기지 않는다
 
         hidden_singles = 0
         names = []
@@ -924,7 +935,7 @@ class LibraryWidget(QWidget):
                 continue
             if flt and flt not in g.casefold():
                 continue
-            if min2 and cnt < 2:
+            if min2 and cnt < 2 and g not in favs:
                 hidden_singles += 1
                 continue
             names.append(g)
@@ -933,13 +944,15 @@ class LibraryWidget(QWidget):
             names.sort(key=lambda g: (-groups[g], natural_key(g)))
         else:
             names.sort(key=natural_key)
+        names.sort(key=lambda g: g not in favs)
 
         if "" in groups and (not flt or flt in UNKNOWN[mode].casefold()):
-            names.insert(0, "")
+            names.insert(sum(g in favs for g in names), "")
 
         items, current = [], None
         for name in names:
-            it = self.side_panel.make_item(name or UNKNOWN[mode], ("group", name), groups[name], GROUP_ICONS[mode])
+            it = self.side_panel.make_item(name or UNKNOWN[mode], ("group", name), groups[name],
+                                          "star_filled" if name in favs else GROUP_ICONS[mode])
             if not name:
                 it.setForeground(theme.SUBTEXT)
                 if mode != "tag":
@@ -1178,6 +1191,20 @@ class LibraryWidget(QWidget):
         self._sidebar_timer.start()
         self.status_message.emit(("★ 즐겨찾기에 추가: " if fav else "즐겨찾기에서 제거: ") + c["title"])
 
+    def toggle_favorite_author(self, name: str):
+        if not name:
+            return
+        fav = name not in self._fav_authors
+        self.db.set_author_favorite(name, fav)
+        self._fav_authors = self.db.favorite_authors()
+        self.proxy.set_filter(fav_authors=self._fav_authors)
+        self._rebuild_sidebar()
+        self.status_message.emit(("★ 즐겨찾는 작가에 추가: " if fav else "즐겨찾는 작가에서 제거: ") + name)
+
+    def _add_favorite_author_action(self, menu: QMenu, name: str):
+        menu.addAction(f"작가 '{name}' 즐겨찾기 해제" if name in self._fav_authors else f"★ 작가 '{name}' 즐겨찾기",
+                       lambda: self.toggle_favorite_author(name))
+
     def _toggle_current_favorite(self):
         self.toggle_favorite(self._comic_at(self._current_view().currentIndex()))
 
@@ -1262,7 +1289,8 @@ class LibraryWidget(QWidget):
         self.status_message.emit(f"{len(ids)}권의 태그를 업데이트했습니다")
 
     def _group_context_menu(self, pos: QPoint):
-        if self._group_mode() != "tag":
+        mode = self._group_mode()
+        if mode not in ("tag", "author"):
             return
         item = self.group_list.itemAt(pos)
         data = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -1270,6 +1298,10 @@ class LibraryWidget(QWidget):
             return
         tag = data[1]
         m = QMenu(self)
+        if mode == "author":
+            self._add_favorite_author_action(m, tag)
+            m.exec(self.group_list.viewport().mapToGlobal(pos))
+            return
         m.addAction("태그 이름 바꾸기…", lambda: self._rename_tag(tag))
         m.addAction("태그 삭제", lambda: self._delete_tag(tag))
         m.exec(self.group_list.viewport().mapToGlobal(pos))
@@ -1424,6 +1456,7 @@ class LibraryWidget(QWidget):
             m.addAction(f"'{c['work']}' 전체 보기", lambda: self._jump_group("work", c["work"]))
         if c["author"]:
             m.addAction(f"작가 '{c['author']}' 작품 보기", lambda: self._jump_group("author", c["author"]))
+            self._add_favorite_author_action(m, c["author"])
         m.addSeparator()
         target = c["path"] if c["kind"] == "folder" else os.path.dirname(c["path"])
         m.addAction("파일 위치 열기", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
@@ -1432,7 +1465,8 @@ class LibraryWidget(QWidget):
 
     def _jump_group(self, mode, value):
         self.side_panel.set_group_mode(mode)
-        if self.side_panel.act_min2.isChecked() and self._cached_groups.get(value, 0) < 2:
+        shown = mode == "author" and value in self._fav_authors
+        if self.side_panel.act_min2.isChecked() and not shown and self._cached_groups.get(value, 0) < 2:
             self.side_panel.act_min2.setChecked(False)
         self._cur_side_key = ("group", value)
         self._restore_side_selection()
