@@ -5,6 +5,8 @@ venv/
 build/
 dist/
 MangaViewer-Setup-*.exe
+MediaViewer-Setup-*.exe
+MediaViewer-*-win64.zip
 MangaViewer-*-win64.zip
 *.egg-info/
 .pytest_cache/

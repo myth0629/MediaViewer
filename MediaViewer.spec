@@ -1,4 +1,4 @@
-# PyInstaller 빌드 설정:  pyinstaller MangaViewer.spec
+# PyInstaller 빌드 설정:  pyinstaller MediaViewer.spec
 # 배포용 exe 는 용량 때문에 PyTorch/VSR 을 넣지 않는다 (Lanczos 업스케일로 동작).
 # VSR 을 쓰려면 README 의 '소스로 실행' 방법을 사용.
 a = Analysis(
@@ -8,6 +8,6 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MangaViewer",
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MediaViewer",
           icon="mangaviewer/assets/icon.ico", console=False, upx=False)
-coll = COLLECT(exe, a.binaries, a.datas, upx=False, name="MangaViewer")
+coll = COLLECT(exe, a.binaries, a.datas, upx=False, name="MediaViewer")

@@ -149,14 +149,14 @@ def test_updater_version_and_release():
         "html_url": "https://github.com/myth0629/MediaViewer/releases/tag/v0.2.0",
         "published_at": "2026-12-21T00:00:00Z",
         "assets": [
-            {"name": "MangaViewer-v0.2.0-win64.zip", "browser_download_url": "https://example/z.zip", "size": 100},
+            {"name": "MediaViewer-v0.2.0-win64.zip", "browser_download_url": "https://example/z.zip", "size": 100},
             {"name": "other.exe", "browser_download_url": "https://example/other.exe", "size": 50},
-            {"name": "MangaViewer-Setup-v0.2.0.exe", "browser_download_url": "https://example/setup.exe", "size": 200},
+            {"name": "MediaViewer-Setup-v0.2.0.exe", "browser_download_url": "https://example/setup.exe", "size": 200},
         ],
     })
     assert rel.version == "0.2.0" and rel.tag == "v0.2.0"
     assert rel.installer_url == "https://example/setup.exe"
-    assert rel.installer_name == "MangaViewer-Setup-v0.2.0.exe"
+    assert rel.installer_name == "MediaViewer-Setup-v0.2.0.exe"
     assert rel.installer_size == 200
     assert rel.zip_url == "https://example/z.zip"
     assert rel.published_at == "2026-12-21"

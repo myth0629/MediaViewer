@@ -281,3 +281,36 @@ def test_video_search_words_and_empty_state(app, db):
     finally:
         w.shutdown()
         w.close()
+
+
+@pytest.mark.parametrize("prewarm_first", [True, False])
+def test_cover_is_never_made_twice_at_once(app, tmp_path, prewarm_first):
+    """미리 만드는 표지와 화면이 요청한 표지가 겹쳐도 한 번만 만들고, 화면에는 반드시 나온다."""
+    from mangaviewer.thumbs import ThumbnailLoader
+
+    started, release, made, shown = threading.Event(), threading.Event(), [], threading.Event()
+
+    def maker(comic, out):
+        made.append(comic["id"])
+        started.set()
+        release.wait(5)
+        Image.new("RGB", (40, 58)).save(out, "JPEG")
+
+    loader = ThumbnailLoader(threads=3, maker=maker, path_fn=lambda c: tmp_path / f"{c['id']}.jpg")
+    loader.ready.connect(lambda *_: shown.set(), DIRECT)
+    comic = {"id": 1}
+    steps = [lambda: loader.prewarm([comic]), lambda: loader.request(comic, 20, 29)]
+    if not prewarm_first:
+        steps.reverse()
+    try:
+        steps[0]()
+        assert started.wait(5)
+        steps[1]()
+        time.sleep(0.2)          # 다른 스레드가 같은 표지를 집어 갈 시간
+        assert made == [1]
+        release.set()
+        assert shown.wait(5)
+        assert made == [1] and not loader.has_failed(1)
+    finally:
+        release.set()
+        loader.shutdown()

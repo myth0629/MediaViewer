@@ -1,14 +1,14 @@
 ; MediaViewer Windows Installer (Inno Setup 6)
 ; 빌드 예시:
-;   pyinstaller --noconfirm MangaViewer.spec
-;   iscc /DAppVersion=0.1.0 installer\MangaViewer.iss
+;   pyinstaller --noconfirm MediaViewer.spec
+;   iscc /DAppVersion=0.1.0 installer\MediaViewer.iss
 
 #ifndef AppVersion
   #define AppVersion "0.5.0"
 #endif
 
 #define MyAppName "MediaViewer"
-#define MyAppExeName "MangaViewer.exe"
+#define MyAppExeName "MediaViewer.exe"
 #define MyAppURL "https://github.com/myth0629/MediaViewer"
 
 [Setup]
@@ -29,7 +29,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..
-OutputBaseFilename=MangaViewer-Setup-v{#AppVersion}
+OutputBaseFilename=MediaViewer-Setup-v{#AppVersion}
 SetupIconFile=..\mangaviewer\assets\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -46,8 +46,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; v0.8.1 까지의 실행 파일 이름. 업데이트 뒤에 예전 exe 가 남지 않게 지운다
+Type: files; Name: "{app}\MangaViewer.exe"
+
 [Files]
-Source: "..\dist\MangaViewer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\MediaViewer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

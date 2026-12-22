@@ -79,7 +79,7 @@ def parse_release(data: dict) -> ReleaseInfo:
     chosen = (preferred or exe_assets or [None])[0]
     if chosen:
         installer_url = chosen.get("browser_download_url") or ""
-        installer_name = chosen.get("name") or f"MangaViewer-Setup-v{version}.exe"
+        installer_name = chosen.get("name") or f"MediaViewer-Setup-v{version}.exe"
         installer_size = int(chosen.get("size") or 0)
 
     for a in assets:
@@ -260,7 +260,7 @@ class InstallerDownloader(QObject):
         self._cancel.set()
 
     def _run(self):
-        dest = Path(tempfile.gettempdir()) / "MangaViewerUpdate" / self.filename
+        dest = Path(tempfile.gettempdir()) / "MediaViewerUpdate" / self.filename
         try:
             path = download_file(
                 self.url,

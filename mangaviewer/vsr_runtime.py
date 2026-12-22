@@ -1,6 +1,6 @@
 """앱 내 RTX VSR 전용 런타임(%APPDATA%\\MangaViewer\\vsr_env) 설치·제거·검증 UI.
 
-설치형 MangaViewer.exe(PyInstaller)에서도 Python/pip 없이 독립 실행형 uv 로
+설치형 MediaViewer.exe(PyInstaller)에서도 Python/pip 없이 독립 실행형 uv 로
 전용 Python 3.12 + PyTorch(cu128) + nvidia-vfx 를 %APPDATA%\\MangaViewer\\vsr_env 에 설치한다.
 앱을 새 버전으로 업데이트해도 vsr_env 는 그대로 유지된다.
 """

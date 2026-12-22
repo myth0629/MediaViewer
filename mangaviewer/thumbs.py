@@ -92,7 +92,7 @@ class ThumbnailLoader(QObject):
         self._stop = False
         # 화면 요청이 없을 때 디스크 썸네일을 미리 만들어 두는 목록 (스레드 1개만 사용)
         self._prewarm: list[dict] = []
-        self._prewarming = False
+        self._prewarming: int | None = None    # 미리 만드는 중인 항목 id
         n = threads or max(2, min(4, (os.cpu_count() or 4) - 1))
         self._threads = [threading.Thread(target=self._run, daemon=True, name=f"thumb{i}") for i in range(n)]
         for t in self._threads:
@@ -134,19 +134,26 @@ class ThumbnailLoader(QObject):
     def forget(self, cid: int):
         self._failed.discard(cid)
 
+    def _next_request(self) -> int | None:
+        """가장 최신 요청. 미리 만드는 중인 항목은 끝날 때까지 미룬다 (같은 파일을 둘이 쓰면 실패한다)."""
+        return next((cid for cid in reversed(self._stack) if cid != self._prewarming), None)
+
     def _run(self):
         while True:
             with self._cond:
-                while not self._stop and not self._stack and (self._prewarming or not self._prewarm):
+                while not self._stop and (cid := self._next_request()) is None and (
+                        self._prewarming is not None or not self._prewarm):
                     self._cond.wait()
                 if self._stop:
                     return
-                if not self._stack:            # 화면 요청이 없을 때만 미리 만들기
+                if cid is None:                # 화면 요청이 없을 때만 미리 만들기
                     comic = self._prewarm.pop()
-                    self._prewarming = True
+                    if comic["id"] in self._busy:   # 화면 요청으로 이미 만드는 중
+                        continue
+                    self._prewarming = comic["id"]
                 else:
                     comic = None
-                    cid, (req, tw, th) = self._stack.popitem()   # 최신 요청부터
+                    req, tw, th = self._stack.pop(cid)
                     self._busy.add(cid)
             if comic is not None:
                 try:
@@ -159,7 +166,7 @@ class ThumbnailLoader(QObject):
                     self._failed.add(comic["id"])
                 finally:
                     with self._cond:
-                        self._prewarming = False
+                        self._prewarming = None
                         self._cond.notify_all()
                 continue
             comic = req
@@ -172,6 +179,7 @@ class ThumbnailLoader(QObject):
                 img = _load_cover(out, tw, th)
                 if img.isNull():
                     raise ValueError("thumbnail decode failed")
+                self._failed.discard(cid)
                 self.ready.emit(cid, tw, img)
             except Exception:
                 self._failed.add(cid)

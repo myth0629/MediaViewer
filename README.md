@@ -1,15 +1,23 @@
 # MediaViewer
 
-만화와 영상을 함께 관리하고 보는 Windows용 데스크톱 라이브러리 뷰어입니다(PySide6). NVIDIA RTX Video Super Resolution(VSR)으로 만화 페이지와 영상을 업스케일합니다. 실행 파일 이름은 `MangaViewer.exe`입니다.
+만화와 영상을 함께 관리하고 보는 Windows용 데스크톱 라이브러리 뷰어입니다(PySide6). NVIDIA RTX Video Super Resolution(VSR)으로 만화 페이지와 영상을 업스케일합니다.
 
 버전별 변경 사항은 [CHANGELOG.md](CHANGELOG.md)에 있습니다.
 
+![서재: 표지 격자와 사이드바](docs/images/library.png)
+
+| 만화 리더 (양면 보기, 페이지 미리보기) | 영상 탭 |
+|---|---|
+| ![만화 리더](docs/images/reader.png) | ![영상 탭](docs/images/videos.png) |
+
+<sub>화면 속 만화와 영상은 스크린샷용으로 만든 예시입니다.</sub>
+
 ## 다운로드 및 설치
 [Releases](../../releases) 페이지에서 아래 중 하나를 받아 사용하세요.
-- **설치 버전(권장)**: `MangaViewer-Setup-v버전.exe`를 실행하면 사용자 폴더(`%LOCALAPPDATA%\Programs\MediaViewer`)에 설치되고 시작 메뉴 바로가기가 만들어집니다.
+- **설치 버전(권장)**: `MediaViewer-Setup-v버전.exe`를 실행하면 사용자 폴더(`%LOCALAPPDATA%\Programs\MediaViewer`)에 설치되고 시작 메뉴 바로가기가 만들어집니다.
   - 설치 후에는 왼쪽 사이드바 아래의 **업데이트**(또는 **설정 → 정보**)로 GitHub Releases의 새 버전을 확인하고 바로 다운로드·자동 업데이트할 수 있습니다.
   - DB와 설정(`%APPDATA%\MangaViewer`)은 업데이트해도 그대로 유지됩니다.
-- **포터블 버전**: `MangaViewer-v버전-win64.zip`을 압축 해제해 `MangaViewer.exe`를 실행합니다.
+- **포터블 버전**: `MediaViewer-v버전-win64.zip`을 압축 해제해 `MediaViewer.exe`를 실행합니다.
 
 배포용 exe에는 용량 때문에 PyTorch가 기본 포함되어 있지 않습니다(기본 Lanczos 동작). RTX GPU가 있다면 설치 후 **설정 → 업스케일 → RTX VSR 런타임**의 설치 버튼 한 번으로 전용 VSR 런타임을 내려받아 바로 사용할 수 있으며, 앱 업데이트 후에도 유지됩니다. 설치 후 디스크를 약 4~5GB 씁니다.
 
@@ -17,8 +25,8 @@
 
 ## 개발 / 배포
 - 테스트: `pip install -e .[dev]` 후 `pytest`
-- exe 빌드: `pyinstaller MangaViewer.spec` → 결과는 `dist/MangaViewer/`에 생깁니다.
-- 설치 파일 빌드(선택): [Inno Setup 6](https://jrsoftware.org/isinfo.php) 설치 후 `iscc /DAppVersion=X.Y.Z installer\MangaViewer.iss`
+- exe 빌드: `pyinstaller MediaViewer.spec` → 결과는 `dist/MediaViewer/`에 생깁니다.
+- 설치 파일 빌드(선택): [Inno Setup 6](https://jrsoftware.org/isinfo.php) 설치 후 `iscc /DAppVersion=X.Y.Z installer\MediaViewer.iss`
 - 릴리스:
   1. `pyproject.toml`과 `mangaviewer/__init__.py`의 버전을 올리고 `CHANGELOG.md`에 변경 사항을 적습니다. 설치 파일의 버전은 빌드할 때 자동으로 들어갑니다.
   2. 커밋을 `main`에 푸시하고 CI가 통과하면 `git tag -a vX.Y.Z -m "vX.Y.Z"`, `git push origin vX.Y.Z`를 실행합니다.
@@ -232,8 +240,9 @@ mangaviewer/
   mainwindow.py         화면 전환, 전체 화면, 연결
   assets/               앱 아이콘(.ico/.png) 및 UI 에셋
 tests/                  pytest 테스트
+docs/images/            README 스크린샷
 installer/
-  MangaViewer.iss       Windows 설치 파일(Inno Setup 6) 스크립트
+  MediaViewer.iss       Windows 설치 파일(Inno Setup 6) 스크립트
 ```
 
 ## 라이선스
